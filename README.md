@@ -41,6 +41,7 @@ The password is prompted, never passed as an argument. If your company uses SSO,
 | `search TERMS` | Search messages, in every team or one (`--team`) |
 | `export CHANNEL [--format md\|jsonl] [-o FILE]` | Export the history of a channel |
 | `status [online\|away\|dnd\|offline\|clear]` | Show or set your status, with `--message` and `--emoji` |
+| `keep-online` | Stay online until you stop it |
 | `mute CHANNEL`, `unmute CHANNEL` | Mute or unmute a channel |
 | `leave-channels --inactive DAYS` | Leave channels where nobody posted for a while |
 | `leave-team [TEAM]` | Leave a team |
@@ -59,6 +60,10 @@ make test 2>&1 | tail -20 | mattermost-helpers send dev
 
 # Do not disturb, with a reason
 mattermost-helpers status dnd --message "Deep work" --emoji tomato
+
+# Always online: until Ctrl-C, or in the background even after a restart
+mattermost-helpers keep-online
+brew services start mattermost-helpers
 
 # Channels silent for a year: look first, then leave
 mattermost-helpers leave-channels --inactive 365 --dry-run

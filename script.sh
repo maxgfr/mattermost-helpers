@@ -56,6 +56,7 @@ Read
 Write
   send TARGET [TEXT]    Send a message to a channel or a @user
   status [STATE]        Show or set your status
+  keep-online           Stay online until you stop it
 
 Clean up
   mute CHANNEL          Mute a channel
@@ -153,6 +154,17 @@ Without arguments, show the current status. 'clear' removes the custom message.
 
   --message TEXT   Custom status message
   --emoji NAME     Its emoji (default: speech_balloon)
+EOF
+      ;;
+    keep-online) cat <<EOF
+Usage: $PROG keep-online
+
+Set your status to online every minute, so it never turns to away or offline,
+until you press Ctrl-C. Do not disturb and out of office are left alone.
+
+To keep it running in the background, also after a restart:
+
+  brew services start $PROG
 EOF
       ;;
     mute|unmute) echo "Usage: $PROG $1 CHANNEL [--team TEAM]" ;;
@@ -430,7 +442,8 @@ load_me() {
   [[ ${#ME_ID} -eq 26 ]] || die "Unexpected answer from the server. Check the URL: $MM_SERVER"
 }
 
-connect() {
+# Server and token, without calling the server.
+load_session() {
   if [[ -n "${MM_TOKEN:-}" ]]; then
     [[ -n "${MM_URL:-}" ]] || die "MM_TOKEN is set but MM_URL is not"
     MM_SERVER="${MM_URL%/}"
@@ -444,8 +457,9 @@ connect() {
   fi
   check_url "$MM_SERVER"
   set_auth "$MM_AUTH"
-  load_me
 }
+
+connect() { load_session; load_me; }
 
 cmd_login() {
   local url user password="" code="" token="" kind="session" tmp
@@ -919,6 +933,39 @@ cmd_status() {
     require_ok "Cannot set the custom status"
     echo "Custom status set."
   fi
+}
+
+# Runs for days, possibly as a service: network failures are retried forever,
+# only a dead session stops it.
+cmd_keep_online() {
+  local state last=""
+  parse_args 0 "" "$@"
+  load_session
+  info "Keeping you online on $MM_SERVER. Press Ctrl-C to stop."
+  while true; do
+    state=""
+    api GET "/users/me/status"
+    if api_ok; then
+      ME_ID=$(jq -r '.user_id // empty' "$BODY" 2>/dev/null) || ME_ID=""
+      state=$(jq -r '.status // empty' "$BODY" 2>/dev/null) || state=""
+    fi
+    case "$state" in
+      ""|dnd|ooo) : ;;
+      *)
+        jq -n --arg id "$ME_ID" '{user_id: $id, status: "online"}' > "$TMP_DIR/status"
+        api PUT "/users/me/status" "$TMP_DIR/status"
+        if api_ok; then state="online"; else state=""; fi
+        ;;
+    esac
+    if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot set the status"; fi
+    # One line per change, not one per minute.
+    state="${state:-unreachable server (HTTP $HTTP_CODE), retrying}"
+    if [[ "$state" != "$last" ]]; then info "$(date '+%Y-%m-%d %H:%M:%S') $state"; fi
+    last="$state"
+    # In the background, so a signal is handled at once.
+    sleep 60 &
+    wait $!
+  done
 }
 
 # set_mute COMMAND MARK_UNREAD "$@"
@@ -1412,6 +1459,7 @@ main() {
     export) cmd_export "$@" ;;
     send) cmd_send "$@" ;;
     status) cmd_status "$@" ;;
+    keep-online) cmd_keep_online "$@" ;;
     mute) set_mute mute mention "$@" ;;
     unmute) set_mute unmute all "$@" ;;
     leave-channels) cmd_leave_channels "$@" ;;

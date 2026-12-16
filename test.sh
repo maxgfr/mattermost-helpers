@@ -41,7 +41,7 @@ offline() {
   expect 0 "Usage:" --help
   expect 0 "Usage:"
   expect 0 "." --version
-  for command in login logout whoami unread read-all teams channels search export send status \
+  for command in login logout whoami unread read-all teams channels search export send status keep-online \
     mute unmute leave-channels leave-team delete-messages user-edit server-backup server-cleanup; do
     expect 0 "Usage: mattermost-helpers $command" "$command" --help
     expect 0 "Usage: mattermost-helpers $command" help "$command"
@@ -65,6 +65,7 @@ offline() {
   expect 1 "Refusing" leave-team some-team
   expect 1 "Refusing" server-cleanup --older-than 30
   expect 1 "Not logged in" teams
+  expect 1 "Not logged in" keep-online
   expect 1 "must start with https" login http://example.com
   expect 0 "Not logged in" logout
   MM_TOKEN=x expect 1 "MM_URL is not" teams
@@ -173,6 +174,20 @@ live() {
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "cleared" status clear
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "dnd" status
   [[ "$OUT" != *tomato* ]] || fail "custom status is still there"
+
+  keep_online() {
+    local pid
+    XDG_CONFIG_HOME="$WORK/bob" "$TEST_BASH" "$ROOT/script.sh" keep-online 2>"$WORK/online.log" &
+    pid=$!
+    sleep 5
+    kill "$pid"
+    wait "$pid" || true
+  }
+  keep_online
+  check "keep-online respects do not disturb" "$(bob status)" dnd
+  bob status away >/dev/null
+  keep_online
+  check "keep-online sets the status back" "$(bob status)" online
 
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "@alice in acme/dev" search backslash
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "No message found" search zzzznothing
