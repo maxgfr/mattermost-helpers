@@ -1,0 +1,35 @@
+name: Check Program
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bash: bash
+          - os: macos-latest
+            bash: /bin/bash # 3.2, the version every Mac ships
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        if: runner.os == 'Linux'
+        run: shellcheck -S warning script.sh test.sh
+      - name: Offline tests
+        run: ./test.sh
+        env:
+          TEST_BASH: ${{ matrix.bash }}
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start a disposable Mattermost server
+        run: docker run -d --name mattermost -p 127.0.0.1:8065:8065 mattermost/mattermost-preview
+      - name: Test every command against it
+        run: ./test.sh live mattermost

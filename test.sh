@@ -1,0 +1,296 @@
+#!/usr/bin/env bash
+
+# Usage:
+#   ./test.sh                  Offline checks
+#   ./test.sh live CONTAINER   Every command, against a fresh and disposable
+#                              mattermost/mattermost-preview container on port 8065
+#
+# TEST_BASH picks the bash that runs the script (e.g. /bin/bash for 3.2 on macOS).
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+ROOT="$PWD"
+TEST_BASH="${TEST_BASH:-bash}"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+export XDG_CONFIG_HOME="$WORK/alice"
+unset MM_URL MM_TOKEN PGDATABASE MM_SQLSETTINGS_DATASOURCE
+COUNT=0
+OUT=""
+
+run() { "$TEST_BASH" "$ROOT/script.sh" "$@"; }
+pass() { COUNT=$((COUNT + 1)); echo "ok - $1"; }
+fail() { echo "FAILED - $1" >&2; echo "$OUT" >&2; exit 1; }
+
+# expect CODE PATTERN ARGS...: exit code and output (stdout + stderr) of a command
+expect() {
+  local code="$1" pattern="$2" actual=0
+  shift 2
+  OUT=$(run "$@" 2>&1 </dev/null) || actual=$?
+  [[ "$actual" == "$code" ]] || fail "'$*' exited with $actual, expected $code"
+  [[ "$OUT" == *"$pattern"* ]] || fail "'$*' did not print: $pattern"
+  pass "$* -> $code"
+}
+
+check() { if [[ "$2" == "$3" ]]; then pass "$1"; else OUT="got: $2"; fail "$1 (expected: $3)"; fi; }
+
+offline() {
+  local command
+  echo "# bash $("$TEST_BASH" -c 'echo $BASH_VERSION')"
+  expect 0 "Usage:" --help
+  expect 0 "Usage:"
+  expect 0 "." --version
+  for command in login logout whoami unread read-all teams channels search export send status \
+    mute unmute leave-channels leave-team delete-messages user-edit server-backup server-cleanup; do
+    expect 0 "Usage: mattermost-helpers $command" "$command" --help
+    expect 0 "Usage: mattermost-helpers $command" help "$command"
+  done
+  expect 2 "Unknown command" nope
+  expect 2 "Unknown option" teams --nope
+  expect 2 "Unknown option" unread --yes
+  expect 2 "Unexpected argument" teams extra
+  expect 2 "needs a value" unread --team
+  expect 2 "needs a value" delete-messages --channel ""
+  expect 2 "Invalid date" delete-messages --before 2026-02-31 --dry-run
+  expect 2 "Invalid date" delete-messages --before yesterday --dry-run
+  expect 2 "number of days" leave-channels --dry-run
+  expect 2 "number of days" leave-channels --inactive 0 --dry-run
+  expect 2 "number of days" server-cleanup --dry-run
+  expect 2 "Unknown status" status sleeping
+  expect 2 "something to change" user-edit bob
+  expect 2 "needs a team name" leave-team --yes
+  expect 1 "Refusing" delete-messages
+  expect 1 "Refusing" leave-channels --inactive 30
+  expect 1 "Refusing" leave-team some-team
+  expect 1 "Refusing" server-cleanup --older-than 30
+  expect 1 "Not logged in" teams
+  expect 1 "must start with https" login http://example.com
+  expect 0 "Not logged in" logout
+  MM_TOKEN=x expect 1 "MM_URL is not" teams
+  mkdir -p "$XDG_CONFIG_HOME/mattermost-helpers"
+  printf 'url=https://a.invalid\ntoken=secret\nkind=token\n' > "$XDG_CONFIG_HOME/mattermost-helpers/config"
+  MM_URL=https://b.invalid expect 1 "differs from the saved session" teams
+  expect 0 "Logged out" logout
+}
+
+# --- Live -------------------------------------------------------------------
+
+URL="http://localhost:8065"
+CONTAINER=""
+PASSWORD='Pa"ss\w0rd=%1 !'
+
+# call TOKEN METHOD PATH [JSON]: direct API access, to prepare and to verify
+call() {
+  curl -sS -X "$2" -H "Authorization: Bearer $1" -H "Content-Type: application/json" \
+    ${4:+-d "$4"} "$URL/api/v4$3"
+}
+bob() { XDG_CONFIG_HOME="$WORK/bob" run "$@"; }
+in_container() { docker exec -i "$CONTAINER" "$@"; }
+new_user() {
+  jq -n --arg u "$1" --arg p "$PASSWORD" '{username: $u, email: "\($u)@example.com", password: $p}' \
+    | curl -sS -H "Authorization: Bearer ${2:-}" -H "Content-Type: application/json" -d @- "$URL/api/v4/users" \
+    | jq -r .id
+}
+token_of() { sed -n 's/^token=//p' "$WORK/$1/mattermost-helpers/config"; }
+post() { call "$1" POST /posts "$(jq -n --arg c "$2" --arg m "$3" --arg r "${4:-}" \
+  '{channel_id: $c, message: $m, root_id: $r}')" | jq -r .id; }
+exists() { call "$ALICE" GET "/posts/$1" | jq -r 'if .id and (.message != null) and (.status_code == null) then "yes" else "no" end'; }
+
+live() {
+  local bob_id team dev old ops dm root reply plain file_id
+  CONTAINER="$1"
+  for _ in $(seq 90); do
+    if curl -sf "$URL/api/v4/system/ping" >/dev/null; then break; fi
+    sleep 2
+  done
+
+  new_user alice >/dev/null
+  OUT=$(printf '%s\n' "$PASSWORD" | run login "$URL/" --user alice 2>&1) || fail login
+  pass "login with a password full of special characters"
+  ALICE=$(token_of alice)
+  bob_id=$(new_user bob "$ALICE")
+  XDG_CONFIG_HOME="$WORK/bob" expect 1 "Not logged in" whoami
+  printf '%s\n' "$PASSWORD" | bob login "$URL" --user bob >/dev/null 2>&1
+  BOB=$(token_of bob)
+  check "session file is private" "$(ls -l "$XDG_CONFIG_HOME/mattermost-helpers/config" | cut -c1-10)" "-rw-------"
+  OUT=$(echo wrong | XDG_CONFIG_HOME="$WORK/none" run login "$URL" --user alice 2>&1) && fail "wrong password accepted"
+  pass "wrong password refused"
+  expect 0 "@alice on $URL" whoami
+
+  team=$(call "$ALICE" POST /teams '{"name":"acme","display_name":"Acme Corp","type":"O"}' | jq -r .id)
+  call "$ALICE" POST /teams '{"name":"other","display_name":"Other","type":"O"}' >/dev/null
+  call "$ALICE" POST "/teams/$team/members" "{\"team_id\":\"$team\",\"user_id\":\"$bob_id\"}" >/dev/null
+  channel() {
+    local id
+    id=$(call "$ALICE" POST /channels "{\"team_id\":\"$team\",\"name\":\"$1\",\"display_name\":\"$2\",\"type\":\"$3\"}" | jq -r .id)
+    call "$ALICE" POST "/channels/$id/members" "{\"user_id\":\"$bob_id\"}" >/dev/null
+    echo "$id"
+  }
+  dev=$(channel dev "Dev Talk" O)
+  old=$(channel old "Old stuff" O)
+  ops=$(channel ops "Ops" P)
+
+  # Bob is an ordinary user: he does the everyday work.
+  expect 0 "Acme Corp" teams
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme/dev" channels --team "acme corp"
+  expect 0 "Sent to acme/dev" send dev 'Quote " and \ backslash' -- --flag
+  check "message is sent verbatim" "$(call "$ALICE" GET "/channels/$dev/posts" | jq -r '.order[0] as $i | .posts[$i].message')" 'Quote " and \ backslash --flag'
+  printf 'line 1\nline 2\n' | run send "Dev Talk" >/dev/null
+  check "message is read from stdin" "$(call "$ALICE" GET "/channels/$dev/posts" | jq -r '.order[0] as $i | .posts[$i].message')" $'line 1\nline 2'
+  expect 0 "Sent to @bob" send @bob hello there
+  expect 0 "Sent to @bob" send @bob again
+  expect 1 "No channel" send nowhere hi
+  dm=$(call "$BOB" GET /users/me/channels | jq -r '.[] | select(.type == "D") | .id')
+
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme/dev" unread
+  [[ "$OUT" == *"@alice"* ]] || fail "unread misses the direct message"
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Dry run" read-all --dry-run
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme/dev" unread
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Marked" read-all --team acme
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "@alice" unread
+  [[ "$OUT" != *"acme/dev"* ]] || fail "read-all --team left the team unread"
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Marked" read-all
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing unread" unread
+
+  # An unread reply in a followed thread
+  root=$(post "$BOB" "$dev" "root by bob")
+  reply=$(post "$ALICE" "$dev" "reply by alice" "$root")
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme" unread
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Marked" read-all
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing unread" unread
+  check "threads are read" "$(call "$BOB" GET "/users/me/teams/$team/threads?totalsOnly=true" | jq .total_unread_threads)" 0
+
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "mute acme/dev" mute dev
+  check "channel is muted" "$(call "$BOB" GET "/channels/$dev/members/me" | jq -r .notify_props.mark_unread)" mention
+  post "$ALICE" "$dev" "while muted" >/dev/null
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing unread" unread
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "unmute acme/dev" unmute acme/dev
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme/dev" unread
+
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "set to dnd" status dnd --message "Deep work" --emoji :tomato:
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "dnd  :tomato: Deep work" status
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "cleared" status clear
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "dnd" status
+  [[ "$OUT" != *tomato* ]] || fail "custom status is still there"
+
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "@alice in acme/dev" search backslash
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "No message found" search zzzznothing
+
+  echo "some notes" > "$WORK/notes.txt"
+  file_id=$(curl -sS -H "Authorization: Bearer $BOB" -F "channel_id=$dev" -F "files=@$WORK/notes.txt" "$URL/api/v4/files" | jq -r '.file_infos[0].id')
+  plain=$(call "$BOB" POST /posts "{\"channel_id\":\"$dev\",\"message\":\"with a file\",\"file_ids\":[\"$file_id\"]}" | jq -r .id)
+  expect 0 "Attachment: notes.txt" export dev
+  [[ "$OUT" == *"· reply"* && "$OUT" != *"joined"* ]] || fail "export: reply or system messages"
+  expect 0 "Exported" export dev --format jsonl -o "$WORK/dev.jsonl"
+  check "jsonl export has usernames" "$(jq -rs 'map(.username) | unique | join(",")' "$WORK/dev.jsonl")" "alice,bob"
+  expect 1 "already exists" export dev -o "$WORK/dev.jsonl"
+  for i in $(seq 230); do echo "$i"; done | xargs -P 8 -I{} curl -sS -o /dev/null -H "Authorization: Bearer $ALICE" \
+    -H "Content-Type: application/json" -d "{\"channel_id\":\"$ops\",\"message\":\"n{}\"}" "$URL/api/v4/posts"
+  check "export reads every page" "$(run export ops --format jsonl 2>/dev/null | wc -l | tr -d ' ')" 230
+
+  # Deleting: Bob's root with a reply from Alice must survive.
+  cd "$WORK"
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Dry run" delete-messages --dry-run
+  check "dry run deletes nothing" "$(exists "$plain")" yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing to delete" delete-messages --before 2020-01-01 --yes
+  post "$BOB" "$dm" "bob in dm" >/dev/null
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Deleted 1 message" delete-messages --channel @alice --yes
+  check "--channel leaves the others" "$(exists "$plain")" yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Deleted 1 message" delete-messages --yes
+  check "plain message is deleted" "$(exists "$plain")" no
+  check "thread root is kept" "$(exists "$root")" yes
+  check "reply of someone else is kept" "$(exists "$reply")" yes
+  check "backup has the message" "$(cat mattermost-backup-*/my-posts.jsonl | jq -r 'select(.message == "with a file") | .message' | sort -u)" "with a file"
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Deleted 1 message" delete-messages --include-threads --yes
+  check "--include-threads deletes the root" "$(exists "$root")" no
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing to delete" delete-messages --yes
+  cd "$ROOT"
+
+  # Profiles
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "nickname:  -> Bobby" user-edit me --nickname Bobby
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "nickname: Bobby -> " user-edit me --nickname ""
+  XDG_CONFIG_HOME="$WORK/bob" expect 1 "Cannot update" user-edit alice --nickname nope
+  expect 0 "first_name:  -> Robert" user-edit @bob --first-name Robert --position "Head of \"Ops\"" --email robert@example.com
+  check "admin edits a user" "$(call "$ALICE" GET "/users/$bob_id" | jq -r '[.first_name, .position, .email] | join("|")')" 'Robert|Head of "Ops"|robert@example.com'
+
+  # Leaving
+  in_container env PGPASSWORD=mostest_password psql -q -h localhost -U mmuser mattermost_test -c \
+    "UPDATE channels SET createat = 1600000000000, lastpostat = 1600000000000 WHERE id IN ('$old', '$ops') OR name = 'town-square'" >/dev/null
+  call "$ALICE" POST /caches/invalidate >/dev/null
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "acme/old" leave-channels --inactive 365 --dry-run
+  [[ "$OUT" != *acme/ops* && "$OUT" != *town-square* && "$OUT" != *acme/dev* ]] || fail "leave-channels lists too much"
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Left 1 channel" leave-channels --inactive 365 --yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Left 1 channel" leave-channels --inactive 365 --include-private --yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 1 "not in a team" leave-team nope --yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Left the team acme" leave-team acme --yes
+  check "bob left the team" "$(call "$BOB" GET /users/me/teams | jq length)" 0
+
+  live_server "$dev"
+
+  expect 0 "Logged out" logout
+  check "logout revokes the session" "$(call "$ALICE" GET /users/me | jq .status_code)" 401
+  XDG_CONFIG_HOME="$WORK/tok" run login "$URL" --token <<< "$BOB" >/dev/null 2>&1
+  XDG_CONFIG_HOME="$WORK/tok" expect 0 "@bob" whoami
+  XDG_CONFIG_HOME="$WORK/tok" expect 0 "Logged out" logout
+  check "a pasted token is not revoked" "$(call "$BOB" GET /users/me | jq -r .id)" "$bob_id"
+}
+
+# The server commands run inside the container, as they would on a real server.
+live_server() {
+  local dev="$1" file_id gone shared gone_path shared_path
+  in_container sh -c 'command -v jq curl >/dev/null || { apt-get update && apt-get install -y jq curl; }' >/dev/null 2>&1
+  docker cp -q script.sh "$CONTAINER:/tmp/mmh"
+  in_container mkdir -p /tmp/out
+
+  upload() { curl -sS -H "Authorization: Bearer $ALICE" -F "channel_id=$dev" -F "files=@$1" "$URL/api/v4/files" | jq -r '.file_infos[0].id'; }
+  query() { in_container env PGPASSWORD=mostest_password psql -qAt -h localhost -U mmuser mattermost_test -c "$1"; }
+  echo gone > "$WORK/gone.txt"
+  echo shared > "$WORK/shared.txt"
+  file_id=$(upload "$WORK/gone.txt")
+  gone=$(call "$ALICE" POST /posts "{\"channel_id\":\"$dev\",\"message\":\"purge me\",\"file_ids\":[\"$file_id\"]}" | jq -r .id)
+  gone_path=$(query "SELECT path FROM fileinfo WHERE id = '$file_id'")
+  file_id=$(upload "$WORK/shared.txt")
+  shared=$(call "$ALICE" POST /posts "{\"channel_id\":\"$dev\",\"message\":\"purge me too\",\"file_ids\":[\"$file_id\"]}" | jq -r .id)
+  shared_path=$(query "SELECT path FROM fileinfo WHERE id = '$file_id'")
+  call "$ALICE" DELETE "/posts/$gone" >/dev/null
+  call "$ALICE" DELETE "/posts/$shared" >/dev/null
+  sleep 2
+  query "UPDATE posts SET deleteat = 1600000000000 WHERE id IN ('$gone', '$shared');
+    UPDATE fileinfo SET deleteat = 1600000000000 WHERE postid IN ('$gone', '$shared');
+    CREATE TEMP TABLE copy AS SELECT * FROM fileinfo WHERE id = '$file_id';
+    UPDATE copy SET id = 'copycopycopycopycopycopyco', deleteat = 0;
+    INSERT INTO fileinfo SELECT * FROM copy;"
+
+  # expect_server CODE PATTERN ARGS...
+  expect_server() {
+    local code="$1" pattern="$2" actual=0
+    shift 2
+    OUT=$(in_container bash /tmp/mmh "$1" --server-dir /mm/mattermost --data-dir /mm/mattermost-data --output /tmp/out "${@:2}" 2>&1) || actual=$?
+    [[ "$actual" == "$code" && "$OUT" == *"$pattern"* ]] || fail "$* (exit $actual)"
+    pass "$* -> $code"
+  }
+  expect_server 0 "Backup saved" server-backup --full
+  in_container sh -c 'cd /tmp/out/mattermost-server-*[0-9] && pg_restore -l database.dump | grep -q "TABLE DATA public posts" && tar -tzf server.tar.gz | grep -q bin/mattermost && test -s config.json'
+  OUT=$(in_container sh -c 'tar -tzf /tmp/out/mattermost-server-*/data.tar.gz')
+  [[ "$OUT" == *"$gone_path"* ]] || fail "the backup misses an uploaded file"
+  pass "the backup holds the database, files, config and server"
+
+  expect_server 0 "Deleted posts to purge:  2" server-cleanup --older-than 30 --dry-run
+  [[ "$OUT" == *"Files to set aside:      1 "* ]] || fail "shared file is counted"
+  check "dry run purges nothing" "$(query "SELECT count(*) FROM posts WHERE id = '$gone'")" 1
+  in_container mkdir -p /tmp/empty
+  expect_server 1 "wrong directory" server-cleanup --older-than 30 --yes --data-dir /tmp/empty
+  expect_server 0 "Moved 1 file(s)" server-cleanup --older-than 30 --yes
+  check "deleted posts are purged" "$(query "SELECT count(*) FROM posts WHERE id IN ('$gone', '$shared')")" 0
+  check "recently deleted posts stay" "$(query "SELECT count(*) > 0 FROM posts WHERE deleteat > 0")" t
+  check "the purged file is set aside" "$(in_container sh -c "cat /tmp/out/mattermost-purged-*/'$gone_path'")" gone
+  check "the shared file stays" "$(in_container cat "/mm/mattermost-data/$shared_path")" shared
+}
+
+if [[ "${1:-}" == live ]]; then
+  live "${2:?usage: ./test.sh live CONTAINER}"
+else
+  offline
+fi
+echo "$COUNT checks passed"

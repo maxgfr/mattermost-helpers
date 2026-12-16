@@ -1,0 +1,5 @@
+.DS_Store
+.impeccable/
+mattermost-backup-*/
+mattermost-server-*/
+mattermost-purged-*/
