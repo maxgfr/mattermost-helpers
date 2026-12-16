@@ -6,7 +6,7 @@
 set -euo pipefail
 umask 077
 
-VERSION="1.2.0"
+VERSION="1.3.0"
 PROG="mattermost-helpers"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mattermost-helpers"
 CONFIG_FILE="$CONFIG_DIR/config"
