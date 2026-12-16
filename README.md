@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Homebrew](https://img.shields.io/badge/homebrew-maxgfr%2Ftap-orange)](https://github.com/maxgfr/homebrew-tap)
 
-Everyday Mattermost chores from the terminal: mark everything as read, clean up your messages, channels and teams, send, search and export. One bash script on top of the REST API, no admin rights needed for your own account.
+Everyday Mattermost chores from the terminal: mark everything as read, get notified, clean up your messages, channels and teams, send, search and export. One bash script on top of the REST API, no admin rights needed for your own account.
 
 ## Install
 
@@ -37,20 +37,28 @@ The password is prompted, never passed as an argument. If your company uses SSO,
 | `unread` | List channels and threads with unread messages and mentions |
 | `read-all [--team T]` | Mark channels, direct messages and threads as read |
 | `teams`, `channels [--team T]` | List what you are in |
-| `send TARGET [TEXT]` | Send a message to a channel or a `@user`, from arguments or standard input |
+| `send TARGET [TEXT]` | Send a message to a channel or a `@user`, from arguments or standard input, with `--file` |
 | `search TERMS` | Search messages, in every team or one (`--team`) |
 | `export CHANNEL [--format md\|jsonl] [-o FILE]` | Export the history of a channel |
-| `status [online\|away\|dnd\|offline\|clear]` | Show or set your status, with `--message` and `--emoji` |
+| `download-files CHANNEL` | Download the attachments of a channel |
+| `digest [--since 24h]` | Summarize mentions, direct and unread messages as Markdown |
+| `watch [--keyword WORD]` | Desktop notification on mentions, direct messages and keywords |
+| `saved` | List your saved messages |
+| `schedule TARGET TEXT --at 09:00` | Let the server send a message later (paid Mattermost plans only) |
+| `remind POST --in 2h` | Get a reminder about a message |
+| `status [online\|away\|dnd\|offline\|clear]` | Show or set your status, with `--message`, `--emoji` and `--for 2h` |
 | `keep-online` | Stay online until you stop it |
+| `join NAME...` | Join public channels, by name or pattern |
 | `mute CHANNEL`, `unmute CHANNEL` | Mute or unmute a channel |
 | `leave-channels --inactive DAYS` | Leave channels where nobody posted for a while |
 | `leave-team [TEAM]` | Leave a team |
 | `delete-messages` | Back up then delete your own messages |
+| `sessions` | List your logged-in devices, or log them out |
 | `user-edit USER` | Change a username, email, name, nickname or position |
 | `server-backup` | Back up the database and uploaded files of a server |
 | `server-cleanup --older-than DAYS` | Purge deleted posts from the database and set their files aside |
 
-`mattermost-helpers <command> --help` lists the options. A channel is a name, `team/name`, `@username` for a direct message, or a channel ID. `--json` is available on `whoami`, `unread`, `teams`, `channels` and `search`.
+`mattermost-helpers <command> --help` lists the options. A channel is a name, `team/name`, `@username` for a direct message, or a channel ID. `--json` is available on `whoami`, `unread`, `teams`, `channels`, `search`, `saved`, `schedule` and `sessions`. Homebrew installs the bash and zsh completions.
 
 ### Examples
 
@@ -59,11 +67,20 @@ The password is prompted, never passed as an argument. If your company uses SSO,
 make test 2>&1 | tail -20 | mattermost-helpers send dev
 
 # Do not disturb, with a reason
-mattermost-helpers status dnd --message "Deep work" --emoji tomato
+mattermost-helpers status dnd --message "Deep work" --emoji tomato --for 2h
 
 # Always online: until Ctrl-C, or in the background even after a restart
 mattermost-helpers keep-online
 brew services start mattermost-helpers
+
+# What did I miss this week?
+mattermost-helpers digest --since 7d -o digest.md
+
+# Be told about your name, direct messages and a keyword
+mattermost-helpers watch --keyword incident
+
+# Join every project channel: look first
+mattermost-helpers join 'project-*' --dry-run
 
 # Channels silent for a year: look first, then leave
 mattermost-helpers leave-channels --inactive 365 --dry-run
@@ -76,7 +93,9 @@ mattermost-helpers delete-messages --channel dev --before 2025-01-01
 
 ## Before you delete
 
-- `delete-messages` saves the text of your messages in `./mattermost-backup-<date>/` first. Attachments are not saved.
+- `delete-messages` saves your messages and their attachments in `./mattermost-backup-<date>/` first. A message whose attachment cannot be saved is kept, unless you pass `--skip-files`.
+- Deleted messages and attachments disappear for everyone, you included, but Mattermost only hides them. They stay in the database, on the disk and in the backups of the server until an administrator erases them, for instance with `server-cleanup`. No script can do that from an ordinary account.
+- Copies that other people downloaded or reposted are not affected, and kept messages keep their attachments.
 - Deleting the first message of a thread deletes the whole thread, so messages that other people replied to are kept. `--include-threads` deletes them **along with those replies**.
 - Only channels you are still in can be scanned. Delete before you leave.
 - Commands that delete or leave ask for confirmation, and refuse to run without a terminal unless you pass `--yes`. Try `--dry-run` first.
