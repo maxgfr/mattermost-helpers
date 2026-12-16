@@ -74,6 +74,7 @@ offline() {
   expect 1 "Refusing" join '*'
   expect 1 "Refusing" sessions --inactive 30
   expect 2 "bash or zsh" completion fish
+  expect 2 "Choose either" delete-messages --include-threads --blank-threads --dry-run
   run completion bash > "$WORK/completion.bash"
   # shellcheck disable=SC1091
   check "bash completion" "$(source "$WORK/completion.bash"; COMP_WORDS=(mattermost-helpers status --f); COMP_CWORD=2; _mattermost_helpers; echo "${COMPREPLY[@]}")" "--for"
@@ -119,7 +120,7 @@ post() { call "$1" POST /posts "$(jq -n --arg c "$2" --arg m "$3" --arg r "${4:-
 exists() { call "$ALICE" GET "/posts/$1" | jq -r 'if .id and (.message != null) and (.status_code == null) then "yes" else "no" end'; }
 
 live() {
-  local bob_id team dev old ops dm root reply plain file_id
+  local bob_id team dev old ops dm root reply plain file_id blank
   CONTAINER="$1"
   for _ in $(seq 90); do
     if curl -sf "$URL/api/v4/system/ping" >/dev/null; then break; fi
@@ -253,7 +254,22 @@ live() {
   check "thread root is kept" "$(exists "$root")" yes
   check "reply of someone else is kept" "$(exists "$reply")" yes
   check "backup has the message" "$(cat mattermost-backup-*/my-posts.jsonl | jq -r 'select(.message == "with a file") | .message' | sort -u)" "with a file"
-  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Deleted 1 message" delete-messages --include-threads --yes
+
+  # Blanking: the root is emptied, the reply stays, others cannot read the old version.
+  file_id=$(curl -sS -H "Authorization: Bearer $BOB" -F "channel_id=$dev" -F "files=@$WORK/notes.txt" "$URL/api/v4/files" | jq -r '.file_infos[0].id')
+  blank=$(call "$BOB" POST /posts "{\"channel_id\":\"$dev\",\"message\":\"blank me\",\"file_ids\":[\"$file_id\"]}" | jq -r .id)
+  post "$ALICE" "$dev" "reply to blank" "$blank" >/dev/null
+  as_bob 0 "To blank:                    2" delete-messages --blank-threads --dry-run
+  check "dry run blanks nothing" "$(call "$ALICE" GET "/posts/$blank" | jq -r .message)" "blank me"
+  as_bob 0 "Blanked 2 message" delete-messages --blank-threads --yes
+  sleep 2
+  check "blanked message is empty" "$(call "$ALICE" GET "/posts/$blank" | jq -c '[.message, (.file_ids // [])]')" '["(message deleted)",[]]'
+  check "its reply stays" "$(call "$ALICE" GET "/posts/$blank/thread" | jq -r '[.posts[].message] | any(. == "reply to blank")')" true
+  check "its attachment is gone" "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$URL/api/v4/files/$file_id")" 404
+  check "its history is closed to others" "$(call "$ALICE" GET "/posts/$blank/edit_history" | jq .status_code)" 403
+  check "both attachments are backed up" "$(find . -path './mattermost-backup-*' -name '*_notes.txt' | wc -l | tr -d ' ')" 2
+  as_bob 0 "Nothing to delete" delete-messages --blank-threads --yes
+  XDG_CONFIG_HOME="$WORK/bob" expect 0 "Deleted 2 message" delete-messages --include-threads --yes
   check "--include-threads deletes the root" "$(exists "$root")" no
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "Nothing to delete" delete-messages --yes
   cd "$ROOT"
