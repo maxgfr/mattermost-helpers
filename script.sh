@@ -300,6 +300,10 @@ server. Only an administrator can erase it, for instance with 'server-cleanup'.
   --include-threads    Also delete your messages that start a thread holding
                        other messages to keep. Mattermost deletes the WHOLE
                        thread, including the replies of other people.
+  --blank-threads      Instead, replace the text of those messages with
+                       "(message deleted)" and remove their attachments. The
+                       replies stay. Others cannot see the old version, but it
+                       remains in the edit history, which your account can open.
   --skip-files         Do not save the attachments
   --team TEAM          Only this team
   --dry-run            Scan, count and back up the text, delete nothing
@@ -375,7 +379,7 @@ OPT_FORMAT="" OPT_OUTPUT="" OPT_MESSAGE="" OPT_EMOJI=""
 OPT_FULL=false OPT_SKIP_FILES=false
 OPT_SERVER_DIR="" OPT_DATA_DIR="" OPT_OLDER_THAN=""
 OPT_FOR="" OPT_AT="" OPT_IN="" OPT_SINCE="" OPT_CANCEL="" OPT_REVOKE="" OPT_KEYWORDS=""
-OPT_MINE=false OPT_NO_NOTIFY=false
+OPT_MINE=false OPT_NO_NOTIFY=false OPT_BLANK_THREADS=false
 PATCH=()
 FILES=()
 
@@ -402,6 +406,7 @@ parse_args() {
       --include-private) OPT_INCLUDE_PRIVATE=true; shift; continue ;;
       --full) OPT_FULL=true; shift; continue ;;
       --skip-files) OPT_SKIP_FILES=true; shift; continue ;;
+      --blank-threads) OPT_BLANK_THREADS=true; shift; continue ;;
       --mine) OPT_MINE=true; shift; continue ;;
       --no-notify) OPT_NO_NOTIFY=true; shift; continue ;;
       --username|--email|--nickname|--first-name|--last-name|--position)
@@ -1643,12 +1648,26 @@ cmd_leave_team() {
 
 # --- Deleting ---------------------------------------------------------------
 
+BLANK_TEXT="(message deleted)"
+
+# Empty a message without touching its replies. Older servers ignore the removal
+# of attachments, so the answer is checked: 1 when anything is left.
+blank_post() {
+  jq -n --arg m "$BLANK_TEXT" '{message: $m, file_ids: []}' > "$TMP_DIR/blank"
+  api PUT "/posts/$1/patch" "$TMP_DIR/blank"
+  if [[ "$HTTP_CODE" == 401 ]]; then progress_end; require_ok "Cannot edit"; fi
+  api_ok && jq -e --arg m "$BLANK_TEXT" '.message == $m and ((.file_ids // []) | length) == 0' "$BODY" >/dev/null
+}
+
 cmd_delete_messages() {
   local cutoff=null out mine failed_log channel_id label before oldest_id oldest_at
   local index=0 channel_count scan_errors=0 hidden=false
   local total kept targets post_id is_root processed=0 deleted=0 skipped=0 errors=0
-  local file_id root_id name unsaved=0
-  parse_args 0 "--channel --before --include-threads --skip-files --team --dry-run --yes" "$@"
+  local file_id root_id name unsaved=0 blanks blanked=0 question=""
+  parse_args 0 "--channel --before --include-threads --blank-threads --skip-files --team --dry-run --yes" "$@"
+  if [[ "$OPT_INCLUDE_THREADS" == true && "$OPT_BLANK_THREADS" == true ]]; then
+    usage_error "Choose either --include-threads or --blank-threads"
+  fi
   if [[ -n "$OPT_BEFORE" ]]; then
     # The round trip refuses dates such as 2026-02-31.
     cutoff=$(jq -n --arg d "$OPT_BEFORE" '($d + "T00:00:00Z" | fromdateiso8601) as $t
@@ -1712,7 +1731,8 @@ cmd_delete_messages() {
   jq -rs --rawfile protected "$TMP_DIR/protected" --argjson all "$OPT_INCLUDE_THREADS" '
     ($protected | split("\n") | map({(.): true}) | add // {}) as $keep
     | unique_by(.id) | sort_by(-.create_at)[]
-    | [.id, ((.root_id // "") == ""), ($keep[.id] // false)] | @tsv' "$mine" > "$TMP_DIR/plan"
+    | [.id, ((.root_id // "") == ""), ($keep[.id] // false),
+       (.message == $blank and ((.file_ids // []) | length) == 0)] | @tsv' --arg blank "$BLANK_TEXT" "$mine" > "$TMP_DIR/plan"
   total=$(count_lines "$TMP_DIR/plan")
   kept=$(awk -F '\t' '$3 == "true"' "$TMP_DIR/plan" | wc -l | tr -d ' ')
   if [[ "$OPT_INCLUDE_THREADS" == true ]]; then
@@ -1721,15 +1741,21 @@ cmd_delete_messages() {
     awk -F '\t' '$3 != "true"' "$TMP_DIR/plan" > "$TMP_DIR/targets"
   fi
   targets=$(count_lines "$TMP_DIR/targets")
+  : > "$TMP_DIR/blanks"
+  if [[ "$OPT_BLANK_THREADS" == true ]]; then
+    awk -F '\t' '$3 == "true" && $4 != "true"' "$TMP_DIR/plan" > "$TMP_DIR/blanks"
+  fi
+  blanks=$(count_lines "$TMP_DIR/blanks")
 
   echo "Your messages found:         $total"
   echo "  starting a shared thread:  $kept"
   echo "To delete:                   $targets"
+  if [[ "$OPT_BLANK_THREADS" == true ]]; then echo "To blank:                    $blanks"; fi
   echo "Backup:                      $out"
   if [[ "$kept" -gt 0 && "$OPT_INCLUDE_THREADS" == true ]]; then
     warn "other replies in those $kept thread(s), including other people's, will be deleted too. They are not backed up."
-  elif [[ "$kept" -gt 0 ]]; then
-    echo "Those $kept message(s) are kept. --include-threads deletes them with their replies."
+  elif [[ "$kept" -gt 0 && "$OPT_BLANK_THREADS" != true ]]; then
+    echo "Those $kept message(s) are kept. --blank-threads empties them, --include-threads deletes them with their replies."
   fi
   if [[ "$scan_errors" -gt 0 ]]; then
     warn "$scan_errors channel(s) could not be fully scanned: the counts are incomplete."
@@ -1738,14 +1764,16 @@ cmd_delete_messages() {
     warn "The server hides part of its older history: those messages cannot be deleted here."
   fi
   if [[ "$OPT_DRY_RUN" == true ]]; then echo "Dry run: nothing was deleted."; return 0; fi
-  if [[ "$targets" -eq 0 ]]; then echo "Nothing to delete."; return 0; fi
-  confirm DELETE "Type DELETE to delete $targets message(s) and their attachments, for everyone: " || return 0
+  if [[ "$((targets + blanks))" -eq 0 ]]; then echo "Nothing to delete."; return 0; fi
+  if [[ "$blanks" -gt 0 ]]; then question=" and blank $blanks"; fi
+  confirm DELETE "Type DELETE to delete $targets message(s)$question, with their attachments, for everyone: " || return 0
 
   # A message stays when its attachment cannot be saved, and so does the message
   # that starts its thread: deleting it would delete both.
   : > "$TMP_DIR/unsaved"
   if [[ "$OPT_SKIP_FILES" != true ]]; then
-    jq -c --rawfile targets "$TMP_DIR/targets" '
+    cat "$TMP_DIR/targets" "$TMP_DIR/blanks" > "$TMP_DIR/touched"
+    jq -c --rawfile targets "$TMP_DIR/touched" '
       ($targets | split("\n") | map(split("\t")[0] // "" | {(.): true}) | add // {}) as $t
       | select($t[.id])' "$mine" > "$TMP_DIR/posts"
     list_files "$TMP_DIR/posts" | sort -u > "$TMP_DIR/files"
@@ -1773,7 +1801,11 @@ cmd_delete_messages() {
       api GET "/posts/$post_id/thread"
       if api_ok && jq -e --arg me "$ME_ID" '[.posts[] | select(.user_id != $me and (.delete_at // 0) == 0)]
           | length > 0' "$BODY" >/dev/null; then
-        skipped=$((skipped + 1))
+        if [[ "$OPT_BLANK_THREADS" == true ]]; then
+          printf '%s\n' "$post_id" >> "$TMP_DIR/blanks"
+        else
+          skipped=$((skipped + 1))
+        fi
         continue
       fi
     fi
@@ -1792,7 +1824,27 @@ cmd_delete_messages() {
   done 3< "$TMP_DIR/targets"
   progress_end
 
+  processed=0
+  blanks=$(count_lines "$TMP_DIR/blanks")
+  while IFS=$'\t' read -r -u 3 post_id _; do
+    processed=$((processed + 1))
+    progress "Blanking $processed/$blanks, $errors error(s)"
+    if grep -qxF -- "$post_id" "$TMP_DIR/unsaved"; then
+      unsaved=$((unsaved + 1))
+    elif blank_post "$post_id"; then
+      blanked=$((blanked + 1))
+    elif [[ "$HTTP_CODE" != 404 ]]; then
+      errors=$((errors + 1))
+      printf '%s\t%s\tblank: %s\n' "$post_id" "$HTTP_CODE" "$(error_message)" >> "$failed_log"
+    fi
+  done 3< "$TMP_DIR/blanks"
+  progress_end
+
   echo "Deleted $deleted message(s)."
+  if [[ "$OPT_BLANK_THREADS" == true ]]; then echo "Blanked $blanked message(s)."; fi
+  if [[ "$blanked" -gt 0 ]]; then
+    info "The old version of a blanked message stays in its edit history, which only your account can open."
+  fi
   if [[ "$deleted" -gt 0 ]]; then
     info "They are hidden from everyone, not erased from the server: only an administrator can do that."
   fi
@@ -1800,7 +1852,7 @@ cmd_delete_messages() {
   if [[ "$unsaved" -gt 0 ]]; then
     echo "Kept $unsaved message(s) whose attachments could not be saved. --skip-files deletes them anyway."
   fi
-  [[ "$errors" -eq 0 ]] || die "$errors message(s) could not be deleted, see $failed_log"
+  [[ "$errors" -eq 0 ]] || die "$errors message(s) could not be processed, see $failed_log"
 }
 
 # --- Administration ---------------------------------------------------------

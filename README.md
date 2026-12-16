@@ -96,7 +96,7 @@ mattermost-helpers delete-messages --channel dev --before 2025-01-01
 - `delete-messages` saves your messages and their attachments in `./mattermost-backup-<date>/` first. A message whose attachment cannot be saved is kept, unless you pass `--skip-files`.
 - Deleted messages and attachments disappear for everyone, you included, but Mattermost only hides them. They stay in the database, on the disk and in the backups of the server until an administrator erases them, for instance with `server-cleanup`. No script can do that from an ordinary account.
 - Copies that other people downloaded or reposted are not affected, and kept messages keep their attachments.
-- Deleting the first message of a thread deletes the whole thread, so messages that other people replied to are kept. `--include-threads` deletes them **along with those replies**.
+- Deleting the first message of a thread deletes the whole thread, so messages that other people replied to are kept. `--blank-threads` replaces their text with "(message deleted)", removes their attachments and leaves the replies alone. The old version stays in the edit history, closed to other users but open to anyone logged in to your account. `--include-threads` deletes them **along with the replies**.
 - Only channels you are still in can be scanned. Delete before you leave.
 - Commands that delete or leave ask for confirmation, and refuse to run without a terminal unless you pass `--yes`. Try `--dry-run` first.
 
