@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
 # Usage:
-#   ./test.sh                  Offline checks
+#   ./test.sh                  Offline checks, some against a simulated server (python3)
 #   ./test.sh live CONTAINER   Every command, against a fresh and disposable
 #                              mattermost/mattermost-preview container on port 8065
 #
@@ -94,6 +94,138 @@ offline() {
   printf 'url=https://a.invalid\ntoken=secret\nkind=token\n' > "$XDG_CONFIG_HOME/mattermost-helpers/config"
   MM_URL=https://b.invalid expect 1 "differs from the saved session" teams
   expect 0 "Logged out" logout
+}
+
+# --- Simulated server -------------------------------------------------------
+
+# What a healthy server cannot show: error pages, long threads, missing metadata.
+# MODE picks the fault; every write is logged in $WORK/writes.
+fake_server() {
+  cat > "$WORK/server.py" <<'PY'
+import json, re, sys, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import parse_qs, urlparse
+
+work, me, bob = sys.argv[1], "a" * 26, "b" * 26
+now = int(time.time() * 1000)
+
+def post(pid, user, at, root="", **more):
+    return {"id": pid.ljust(26, "0"), "user_id": user, "create_at": at, "delete_at": 0, "root_id": root,
+            "message": pid, "type": "", "channel_id": "c" * 26, **more}
+
+def listing(posts, **more):
+    return {"order": [p["id"] for p in posts], "posts": {p["id"]: p for p in posts}, **more}
+
+root = post("root", me, now - 5000)
+thread = [root] + [post(f"mine{i:04}", me, now - 4000 + i, root["id"]) for i in range(250)]
+late = post("late", bob, now - 1000, root["id"])
+file_post = post("file", me, now - 5000, file_ids=["f" * 26], metadata={})
+busy = [post(f"busy{i:04}", bob, now - i * 10, message=f"@alice {i}") for i in range(1200)]
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def answer(self, body, code=200):
+        data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_GET(self):
+        mode = open(work + "/mode").read().strip()
+        url = urlparse(self.path)
+        path, query = url.path[7:], {k: v[0] for k, v in parse_qs(url.query).items()}
+        if mode.startswith("forbidden ") and re.search(mode[10:], path): return self.answer({"message": "no access"}, 403)
+        if mode.startswith("html ") and re.search(mode[5:], path): return self.answer("<html>Sign in to the proxy</html>")
+        if path == "/users/me": return self.answer({"id": me, "username": "alice", "create_at": 1})
+        if path == "/users/me/teams": return self.answer([{"id": "t" * 26, "name": "team", "display_name": "Team"}])
+        if path == "/users/me/channels":
+            return self.answer([{"id": "c" * 26, "name": "dev", "display_name": "Dev", "type": "O", "team_id": "t" * 26,
+                                 "last_post_at": now, "create_at": 1, "total_msg_count": 9}])
+        if path.endswith("/channels/members"): return self.answer([{"channel_id": "c" * 26, "msg_count": 9, "mention_count": 0,
+                                                                    "last_viewed_at": now, "notify_props": {}}])
+        if path == "/config/client": return self.answer({"CollapsedThreads": "disabled"})
+        if path.endswith("/thread"):
+            if "fromPost" in query: return self.answer(listing([root] + thread[200:] + [late], has_next=False))
+            return self.answer(listing(thread[:200], has_next=True) if mode == "thread" else listing([root]))
+        if path.endswith("/posts"):
+            posts = {"files": [file_post], "digest": busy, "thread": thread[::-1]}.get(mode, [root])
+            if "since" in query: return self.answer(listing(posts[-1000:]))  # as in GetPostsSince: any 1000 of them
+            if "before" in query: posts = posts[[p["id"] for p in posts].index(query["before"]) + 1:]
+            return self.answer(listing(posts[:int(query["per_page"])]))
+        self.answer({"message": "not found"}, 404)
+    def write(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "null")
+        if self.path.endswith("/users/ids"): return self.answer([{"id": i, "username": "bob"} for i in body])
+        with open(work + "/writes", "a") as log: log.write(f"{self.command} {self.path[7:]}\n")
+        self.answer({"status": "OK"})
+    do_POST = do_PUT = do_DELETE = write
+
+server = HTTPServer(("127.0.0.1", 0), Handler)
+open(work + "/port", "w").write(str(server.server_port))
+server.serve_forever()
+PY
+  python3 "$WORK/server.py" "$WORK" &
+  SERVER_PID=$!
+  trap 'kill "$SERVER_PID" 2>/dev/null; rm -rf "$WORK"' EXIT
+  for _ in $(seq 50); do if [[ -s "$WORK/port" ]]; then break; fi; sleep 0.1; done
+  MM_URL="http://127.0.0.1:$(cat "$WORK/port")"
+  export MM_URL MM_TOKEN=token
+}
+
+# simulate MODE CODE PATTERN ARGS...
+simulate() {
+  echo "$1" > "$WORK/mode"
+  shift
+  : > "$WORK/writes"
+  expect "$@"
+}
+writes() { wc -l < "$WORK/writes" | tr -d ' '; }
+
+simulated() {
+  local command kind
+  fake_server
+  mkdir "$WORK/run"
+  cd "$WORK/run"
+  simulate ok 0 "Deleted 1 message" delete-messages --yes
+  check "the message is deleted" "$(cat "$WORK/writes")" "DELETE /posts/root0000000000000000000000"
+
+  # An answer that is not a thread says nothing about the replies.
+  simulate "html /thread$" 1 "could not be processed" delete-messages --yes
+  check "nothing deleted after an unreadable thread" "$(writes)" 0
+  # Recent servers return threads by pages of 200.
+  simulate thread 0 "Kept 1 message" delete-messages --yes
+  check "a reply on the second page of a thread is seen" "$(grep -c root0 "$WORK/writes" || true)" 0
+  # The server may leave the attachments out of the metadata.
+  simulate files 0 "Kept 1 message" delete-messages --yes
+  check "a message whose attachment is unknown is kept" "$(writes)" 0
+
+  # The server cuts `since` to 1000 messages, in no particular order.
+  simulate digest 0 "@alice 0" digest --since 1d
+  check "digest reads every message" "$(grep -c "@alice" <<< "$OUT")" 1200
+
+  # A refused or foreign answer is an error, never "nothing found".
+  for kind in forbidden html; do
+    while IFS='|' read -r path command; do
+      # shellcheck disable=SC2086
+      simulate "$kind $path" 1 "Error" $command
+      check "nothing written ($kind $path)" "$(writes)" 0
+    done <<'EOF'
+/users/me$|whoami
+/teams$|teams
+/channels$|channels
+/channels$|leave-channels --inactive 1 --yes
+/channels$|delete-messages --yes
+/members$|unread
+/members$|read-all
+/posts$|export dev
+/posts$|digest
+/flagged$|saved
+/sessions$|sessions --inactive 1 --yes
+/team/|schedule
+/teams/.*/channels$|join x*  --yes
+EOF
+  done
+  cd "$ROOT"
 }
 
 # --- Live -------------------------------------------------------------------
@@ -437,5 +569,6 @@ if [[ "${1:-}" == live ]]; then
   live "${2:?usage: ./test.sh live CONTAINER}"
 else
   offline
+  simulated
 fi
 echo "$COUNT checks passed"

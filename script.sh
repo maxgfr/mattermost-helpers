@@ -961,7 +961,7 @@ cmd_read_all() {
 # --- Digest and notifications -----------------------------------------------
 
 cmd_digest() {
-  local cutoff since out id
+  local cutoff since out id before
   parse_args 0 "--since --output --team" "$@"
   since=$(parse_duration --since "${OPT_SINCE:-24h}") || exit 2
   if [[ -n "$OPT_OUTPUT" && -e "$OPT_OUTPUT" ]]; then die "$OPT_OUTPUT already exists"; fi
@@ -973,16 +973,24 @@ cmd_digest() {
   cutoff=$((($(date +%s) - since) * 1000))
   : > "$TMP_DIR/recent"
   for id in $(jq -r --argjson c "$cutoff" '.[] | select(.last_post_at >= $c) | .id' "$CHANNELS"); do
-    fetch "/channels/$id/posts?since=$cutoff" "recent messages"
-    jq -c "$JQ_LIB"' .posts[] | select(.create_at >= $c and (.delete_at // 0) == 0 and .user_id != $me)
-      | select(is_system | not)' --arg me "$ME_ID" --argjson c "$cutoff" "$BODY" >> "$TMP_DIR/recent"
+    # Page by page: with `since`, the server returns 1000 messages at most, in any order.
+    before=""
+    while true; do
+      fetch "/channels/$id/posts?per_page=200${before:+&before=$before}" "recent messages"
+      jq -c "$JQ_LIB"' .posts as $p | .order[] | $p[.]
+        | select(.create_at >= $c and (.delete_at // 0) == 0 and .user_id != $me)
+        | select(is_system | not)' --arg me "$ME_ID" --argjson c "$cutoff" "$BODY" >> "$TMP_DIR/recent"
+      if jq -e --argjson c "$cutoff" '(.order | length) == 0 or .posts[.order | last].create_at < $c' \
+        "$BODY" >/dev/null; then break; fi
+      before=$(jq -r "$JQ_LIB next_page" "$BODY")
+    done
   done
   jq -s 'map(.user_id) | unique' "$TMP_DIR/recent" > "$TMP_DIR/authors"
   load_users "$TMP_DIR/authors"
   out="$TMP_DIR/digest.md"
   jq -rs "$JQ_LIB"' ($members | map({(.channel_id): .}) | add // {}) as $m
     | ($channels[0] | map({(.id): .}) | add // {}) as $c
-    | map(. as $p | $c[.channel_id] as $channel | $m[.channel_id] as $member
+    | unique_by(.id) | map(. as $p | $c[.channel_id] as $channel | $m[.channel_id] as $member
       | mentions($me) as $mentioned | ($channel.type == "D" or $channel.type == "G") as $direct
       | . + {channel: $channel, mentioned: $mentioned}
       | select($mentioned or $direct
@@ -1285,9 +1293,11 @@ read_history() {
 }
 
 # Attachments of the posts in a JSON lines file: file ID, post ID, root ID (or -)
-# and a file name that is unique, sortable and safe.
+# and a file name that is unique, sortable and safe. The server leaves a file out of
+# the metadata when it fails to look it up: it is still listed, by its ID.
 list_files() {
-  jq -r "$JQ_LIB"' . as $post | (.metadata.files // [])[]
+  jq -r "$JQ_LIB"' . as $post | (.metadata.files // []) as $known
+    | ($known + ((.file_ids // []) - [$known[].id] | map({id: ., name: "unnamed"})))[]
     | [.id, $post.id, (if ($post.root_id // "") == "" then "-" else $post.root_id end),
        ($post.create_at / 1000 | floor | strftime("%Y%m%d-%H%M%S")) + "_" + .id[:8] + "_"
        + (.name | clean | gsub("[/\\\\\n\t]"; "_") | if length > 50 then .[-50:] else . end)] | @tsv' "$1"
@@ -1659,6 +1669,23 @@ blank_post() {
   api_ok && jq -e --arg m "$BLANK_TEXT" '.message == $m and ((.file_ids // []) | length) == 0' "$BODY" >/dev/null
 }
 
+# others_replied POST_ID: 0 when somebody else has a message in this thread, 1 when
+# nobody has, 2 when the thread could not be read (HTTP_CODE is then never 2xx).
+# Recent servers return threads by pages of 200, older ones in one piece.
+others_replied() {
+  local next=""
+  while true; do
+    api GET "/posts/$1/thread$next"
+    if api_ok && ! jq -e '.posts | type == "object"' "$BODY" >/dev/null 2>&1; then HTTP_CODE="000"; fi
+    api_ok || return 2
+    if jq -e --arg me "$ME_ID" 'any(.posts[]; .user_id != $me and (.delete_at // 0) == 0)' "$BODY" >/dev/null; then return 0; fi
+    next=$(jq -r --arg root "$1" 'if .has_next == true
+      then [.posts[] | select(.id != $root)] | max_by([.create_at, .id])
+        | "?direction=down&fromPost=\(.id)&fromCreateAt=\(.create_at)" else empty end' "$BODY")
+    if [[ -z "$next" ]]; then return 1; fi
+  done
+}
+
 cmd_delete_messages() {
   local cutoff=null out mine failed_log channel_id label before oldest_id oldest_at
   local index=0 channel_count scan_errors=0 hidden=false
@@ -1798,9 +1825,7 @@ cmd_delete_messages() {
     fi
     if [[ "$is_root" == true && "$OPT_INCLUDE_THREADS" != true ]]; then
       # Someone may have replied since the scan.
-      api GET "/posts/$post_id/thread"
-      if api_ok && jq -e --arg me "$ME_ID" '[.posts[] | select(.user_id != $me and (.delete_at // 0) == 0)]
-          | length > 0' "$BODY" >/dev/null; then
+      if others_replied "$post_id"; then
         if [[ "$OPT_BLANK_THREADS" == true ]]; then
           printf '%s\n' "$post_id" >> "$TMP_DIR/blanks"
         else
