@@ -33,11 +33,16 @@ count_lines() { wc -l < "$1" | tr -d ' '; }
 JQ_LIB='def clean: gsub("[\\x00-\\x08\\x0b-\\x1f\\x7f]"; "");
 def day: (. / 1000 | floor | strftime("%Y-%m-%d %H:%M"));
 def local_day: (. / 1000 | floor | strflocaltime("%Y-%m-%d %H:%M"));
-# Where the next page of a channel starts. `before` skips the messages created in
-# the same millisecond as the cursor, so it is the last message that is newer than
-# the oldest one: pages overlap a little, and callers drop duplicates by ID.
-def next_page: .posts as $p | .order as $o | ($p[$o | last].create_at) as $oldest
-  | [$o[] | select($p[.].create_at > $oldest)] | last // ($o | last);
+# A list of messages where every ID of `order` comes with its message.
+def is_post_list: (.order | type) == "array"
+  and ((.posts | type) == "object" or (.order == [] and .posts == null))
+  and (.posts as $p | all(.order[]; $p[.].id == .));
+# What must not have changed between the backup of a message and its deletion.
+def fingerprint: [.user_id, (.root_id // ""), .message, (.file_ids // [])] | tojson | @base64;
+# The server leaves a file out of the metadata when it fails to look it up: it is
+# still listed, by its ID.
+def attachments: (.metadata.files // []) as $known
+  | ($known + ((.file_ids // []) - [$known[].id] | map({id: ., name: "unnamed"})))[];
 def is_system: (.type // "") | startswith("system_");
 def mentions($me): (.message // "") | test("(^|[^a-z0-9._-])@(all|channel|here|"
   + ($me | gsub("\\."; "\\.")) + ")(?![a-z0-9_-]|\\.[a-z0-9])"; "i");'
@@ -192,13 +197,15 @@ EOF
     schedule) cat <<EOF
 Usage: $PROG schedule TARGET [TEXT...] (--at TIME | --in DURATION) [--team TEAM]
        $PROG schedule [--json]
-       $PROG schedule --cancel ID
+       $PROG schedule --cancel ID [--yes]
 
 Let the server send a message later. Without arguments, list what is scheduled.
 Mattermost reserves this feature to servers with a paid license.
 
   --at TIME       HH:MM (the next one) or "YYYY-MM-DD HH:MM", local time
   --in DURATION   30m, 2h, 1d...
+  --dry-run       Check the target or the ID, schedule or cancel nothing
+  -y, --yes       Do not ask for confirmation before cancelling
 EOF
       ;;
     remind) cat <<EOF
@@ -220,7 +227,7 @@ EOF
       ;;
     sessions) cat <<EOF
 Usage: $PROG sessions [--json]
-       $PROG sessions --revoke ID
+       $PROG sessions --revoke ID [--dry-run] [--yes]
        $PROG sessions --inactive DAYS [--dry-run] [--yes]
 
 List your logged-in devices, or log them out: one, or all those unused for DAYS
@@ -236,7 +243,8 @@ EOF
     send) cat <<EOF
 Usage: $PROG send TARGET [TEXT...] [--file FILE]... [--team TEAM]
 
-Send a message to a channel or a @user. Without TEXT or FILE, read standard
+Send a message to a channel or a @user. @user is always a direct message, and a
+name that fits several channels is refused. Without TEXT or FILE, read standard
 input. --file attaches a file, up to 10 times:
 
   $PROG send @alice "Build is green" --file report.pdf
@@ -280,7 +288,7 @@ Leave the channels where nobody posted for DAYS days.
 EOF
       ;;
     leave-team) cat <<EOF
-Usage: $PROG leave-team [TEAM] [--yes]
+Usage: $PROG leave-team [TEAM] [--dry-run] [--yes]
 
 Leave a team. Without TEAM, choose from a list.
 EOF
@@ -289,7 +297,10 @@ EOF
 Usage: $PROG delete-messages [options]
 
 Delete your own messages and their attachments, after saving them in
-./mattermost-backup-<date>. A message whose attachment cannot be saved is kept.
+./mattermost-backup-<date>. A message whose attachment cannot be saved in full is
+kept. So is one that was edited, or got a reply, after it was saved: each message
+is read again right before it is deleted. The exit code is 1 when a channel could
+not be scanned in full, or a message not saved, checked or deleted.
 
 Nobody can see or restore them in Mattermost anymore, but Mattermost only hides
 deleted data: it stays in the database, on the disk and in the backups of the
@@ -299,7 +310,8 @@ server. Only an administrator can erase it, for instance with 'server-cleanup'.
   --before YYYY-MM-DD  Only messages older than this date (UTC)
   --include-threads    Also delete your messages that start a thread holding
                        other messages to keep. Mattermost deletes the WHOLE
-                       thread, including the replies of other people.
+                       thread, including the replies of other people. They are
+                       saved first, in thread-replies.jsonl.
   --blank-threads      Instead, replace the text of those messages with
                        "(message deleted)" and remove their attachments. The
                        replies stay. Others cannot see the old version, but it
@@ -501,7 +513,7 @@ confirm() {
   if [[ "$OPT_YES" == true ]]; then return 0; fi
   read -r -p "$2" answer || true
   if [[ "$answer" == "$1" ]]; then return 0; fi
-  info "Cancelled."
+  info "Not confirmed, nothing changed."
   return 1
 }
 
@@ -564,16 +576,33 @@ require_ok() {
 # fetch PATH WHAT: GET or die
 fetch() { api GET "$1"; require_ok "Cannot load $2"; }
 
-# download_file ID DESTINATION: 1 when it fails. Nothing partial is left behind.
-download_file() {
-  if HTTP_CODE=$(curl -sS --retry 4 --connect-timeout 30 --speed-limit 1 --speed-time 60 \
-      -o "$2.part" -w '%{http_code}' -H "@$AUTH_HEADER" \
-      "$MM_SERVER/api/v4/files/$1" </dev/null) && api_ok; then
-    mv "$2.part" "$2"
-  else
-    rm -f "$2.part"
-    return 1
+# save_file ID DESTINATION SIZE: 1, with the reason in FILE_ERROR, unless the whole
+# file is there. SIZE is the one the server recorded, or - to ask for it: an error
+# page or a cut download must not pass for the file. The API gives no checksum.
+FILE_ERROR=""
+save_file() {
+  local size="$3" actual
+  if [[ "$size" == - ]]; then
+    api GET "/files/$1/info"
+    size=""
+    if api_ok; then size=$(jq -r --arg id "$1" 'select(.id == $id) | .size | numbers' "$BODY" 2>/dev/null) || size=""; fi
+    if [[ -z "$size" ]]; then FILE_ERROR="HTTP $HTTP_CODE, its size is unknown"; return 1; fi
   fi
+  : > "$2.part"
+  HTTP_CODE=$(curl -sS --retry 4 --connect-timeout 30 --speed-limit 1 --speed-time 60 \
+    -o "$2.part" -w '%{http_code}' -H "@$AUTH_HEADER" "$MM_SERVER/api/v4/files/$1" </dev/null) || HTTP_CODE="000"
+  actual=$(wc -c < "$2.part" | tr -d ' ')
+  if ! api_ok; then
+    FILE_ERROR="HTTP $HTTP_CODE"
+  elif [[ "$actual" != "$size" ]]; then
+    FILE_ERROR="received $actual bytes instead of $size"
+  elif mv "$2.part" "$2"; then
+    return 0
+  else
+    FILE_ERROR="cannot write it"
+  fi
+  rm -f "$2.part"
+  return 1
 }
 
 # upload_file CHANNEL_ID FILE: the response is in $BODY
@@ -700,7 +729,8 @@ cmd_logout() {
     set_auth "$MM_AUTH"
     api POST "/users/logout"
     if ! api_ok && [[ "$HTTP_CODE" != 401 ]]; then
-      warn "The server did not revoke the session (HTTP $HTTP_CODE)"
+      rm -f "$CONFIG_FILE"
+      die "The session is forgotten here, but the server did not revoke it (HTTP $HTTP_CODE). Revoke it from another device."
     fi
   fi
   rm -f "$CONFIG_FILE"
@@ -731,13 +761,17 @@ load_teams() {
 
 # Sets TEAM_ID and TEAM_NAME from a name, display name or ID.
 resolve_team() {
-  local found
-  found=$(jq -r --arg t "$1" '
-    ([.[] | select(.id == $t or .name == $t)]
-     + [.[] | select((.display_name | ascii_downcase) == ($t | ascii_downcase))])
-    | first // empty | [.id, .name] | @tsv' "$TEAMS")
-  [[ -n "$found" ]] || die "You are not in a team named '$1'. See '$PROG teams'."
-  IFS=$'\t' read -r TEAM_ID TEAM_NAME <<< "$found"
+  local matches="$TMP_DIR/matches"
+  jq -r --arg t "$1" '
+    [.[] | select(.id == $t)] as $exact
+    | (if ($exact | length) > 0 then $exact
+       else map(select(.name == $t or (.display_name | ascii_downcase) == ($t | ascii_downcase))) end)[]
+    | [.id, .name] | @tsv' "$TEAMS" > "$matches"
+  case "$(count_lines "$matches")" in
+    0) die "You are not in a team named '$1'. See '$PROG teams'." ;;
+    1) IFS=$'\t' read -r TEAM_ID TEAM_NAME < "$matches" ;;
+    *) die "Several teams match '$1', use an ID: $(awk -F '\t' '{ print $2 " (" $1 ")" }' "$matches" | paste -sd ' ' -)" ;;
+  esac
 }
 
 apply_team_option() { if [[ -n "$OPT_TEAM" ]]; then resolve_team "$OPT_TEAM"; fi; }
@@ -786,19 +820,22 @@ load_channels() {
   fi
 }
 
-# Sets CHANNEL_ID and CHANNEL_LABEL. The most specific kind of match wins.
+# Sets CHANNEL_ID and CHANNEL_LABEL. An ID or a team/name designates one channel.
+# @user only ever designates a direct message: anyone can name a channel "@user".
+# Anything else is compared to both names of the channels, and must fit only one.
 find_channel() {
   local ref="${1#\~}" matches="$TMP_DIR/matches"
-  jq -r --arg r "$ref" '
-    [.[] | select(.id == $r or .label == $r)] as $exact
-    | [.[] | select(.name == $r)] as $named
-    | [.[] | select((.display_name // "" | ascii_downcase) == ($r | ascii_downcase))] as $shown
-    | (if ($exact | length) > 0 then $exact elif ($named | length) > 0 then $named else $shown end)
-    | .[] | [.id, .label] | @tsv' "$CHANNELS" > "$matches"
+  jq -r --arg r "$ref" '($r | ascii_downcase) as $low
+    | [.[] | select(.id == $r or ((.type == "O" or .type == "P") and .label == $r))] as $exact
+    | (if $r | startswith("@") then map(select(.type == "D" and (.label | ascii_downcase) == $low))
+       elif ($exact | length) > 0 then $exact
+       else map(select(.name == $r or (.type != "D" and (.display_name // "" | ascii_downcase) == $low))) end)[]
+    | [.id, .label, (if (.type == "O" or .type == "P") and (.label | startswith("?") | not) then .label else .id end)]
+    | @tsv' "$CHANNELS" > "$matches"
   case "$(count_lines "$matches")" in
     0) return 1 ;;
-    1) IFS=$'\t' read -r CHANNEL_ID CHANNEL_LABEL < "$matches" ;;
-    *) die "Several channels match '$1', use one of: $(cut -f2 "$matches" | paste -sd ' ' -)" ;;
+    1) IFS=$'\t' read -r CHANNEL_ID CHANNEL_LABEL _ < "$matches" ;;
+    *) die "Several channels match '$1', use one of: $(cut -f3 "$matches" | paste -sd ' ' -)" ;;
   esac
 }
 
@@ -832,6 +869,91 @@ cmd_channels() {
   fi
 }
 
+# --- History ----------------------------------------------------------------
+
+PAGE_CHANNEL="" PAGE_ANCHOR="" PAGE_NUMBER=0 PAGE_OLDEST=0 PAGE_HIDDEN=0 PAGE_ERROR=""
+PAGE_RESTARTED=false
+
+# Read the messages of a channel, newest first, each of them once:
+#   open_channel ID
+#   while next_page; do ... $TMP_DIR/page ... done
+# Every page holds one message per line. The loop ends after the last page, or with
+# PAGE_ERROR set when the rest could not be read: callers must check it.
+# PAGE_OLDEST is the time of the oldest message read, and PAGE_HIDDEN the time of the
+# latest one that the server hides because of its plan (0 when it hides nothing).
+open_channel() {
+  PAGE_CHANNEL="$1" PAGE_ANCHOR="" PAGE_NUMBER=0 PAGE_OLDEST=0 PAGE_HIDDEN=0 PAGE_ERROR=""
+  PAGE_RESTARTED=false
+  echo '{"seen": [], "here": []}' > "$TMP_DIR/page.state"
+}
+
+# `before` skips the messages created in the same millisecond as its message. So the
+# anchor is the last message newer than the oldest one: pages overlap a little, and
+# `seen` drops the duplicates. When a page holds a single millisecond, the anchor
+# stays and the page number moves. `here` lists what came since the anchor: pages of
+# the same anchor never overlap, unless the server orders these messages differently
+# from one page to the next. A message seen twice then means another one is missing.
+next_page() {
+  local size new broken hidden anchor
+  while true; do
+    api GET "/channels/$PAGE_CHANNEL/posts?per_page=200&page=$PAGE_NUMBER${PAGE_ANCHOR:+&before=$PAGE_ANCHOR}"
+    if ! api_ok; then PAGE_ERROR="HTTP $HTTP_CODE, $(error_message)"; return 1; fi
+    if ! jq -c --slurpfile state "$TMP_DIR/page.state" --arg anchor "$PAGE_ANCHOR" --argjson number "$PAGE_NUMBER" \
+        --argjson restarted "$PAGE_RESTARTED" "$JQ_LIB"'
+        def set: map({(.): true}) | add // {};
+        if is_post_list and (.posts as $p | all(.order[]; $p[.].create_at | type == "number")) then . else error("not posts") end
+        | (.posts // {}) as $p | (.order | to_entries | unique_by(.value) | sort_by(.key) | map(.value)) as $order
+        | ($state[0].seen | set) as $seen | ($state[0].here | set) as $here
+        | [$order[] | select($seen[.] | not)] as $new
+        | ([$order[] | $p[.].create_at] | min) as $oldest
+        | ([$order[] | $p[.] | select(.create_at > $oldest)] | min_by(.create_at) | .id) as $next
+        | {size: ($order | length), new: $new, oldest: ($oldest // 0), hidden: (.first_inaccessible_post_time // 0),
+           broken: ($number > 0 and any($order[]; $here[.]))}
+          + if $next then {anchor: $next, here: [], seen: ([$order[] | select($p[.].create_at == $oldest)]
+              + if $restarted then $state[0].seen else [] end)}
+            else {anchor: $anchor, seen: ($state[0].seen + $new), here: ($state[0].here + $order)} end' \
+        "$BODY" > "$TMP_DIR/page.new" 2>/dev/null \
+      || [[ ! -s "$TMP_DIR/page.new" ]] \
+      || ! jq -c --slurpfile state "$TMP_DIR/page.new" '(.posts // {}) as $p | $state[0].new[] | $p[.]' "$BODY" > "$TMP_DIR/page"; then
+      PAGE_ERROR="the server did not answer with a list of messages"
+      return 1
+    fi
+    IFS=' ' read -r size new broken PAGE_OLDEST hidden anchor < <(jq -r \
+      '"\(.size) \(.new | length) \(.broken) \(.oldest) \(.hidden) \(.anchor)"' "$TMP_DIR/page.new")
+    if [[ "$hidden" -gt "$PAGE_HIDDEN" ]]; then PAGE_HIDDEN="$hidden"; fi
+    if [[ "$broken" == true && -z "$PAGE_ANCHOR" && "$PAGE_RESTARTED" == false ]]; then
+      # Without an anchor, new messages shift the pages. They also provide an anchor.
+      PAGE_RESTARTED=true PAGE_NUMBER=0
+      jq -c '.here = []' "$TMP_DIR/page.state" > "$TMP_DIR/page.new"
+      mv "$TMP_DIR/page.new" "$TMP_DIR/page.state"
+      continue
+    fi
+    mv "$TMP_DIR/page.new" "$TMP_DIR/page.state"
+    if [[ "$broken" == true ]]; then
+      PAGE_ERROR="the server repeats messages sent at the same time, others may be missing"
+      return 1
+    fi
+    if [[ "$size" -eq 0 ]]; then return 1; fi
+    if [[ "$anchor" == "$PAGE_ANCHOR" ]]; then PAGE_NUMBER=$((PAGE_NUMBER + 1)); else PAGE_NUMBER=0; fi
+    PAGE_ANCHOR="$anchor"
+    if [[ "$new" -gt 0 ]]; then return 0; fi
+  done
+}
+
+# require_history WHAT: stop here when the loop over next_page ended too early.
+require_history() {
+  if [[ -z "$PAGE_ERROR" ]]; then return 0; fi
+  progress_end
+  if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot load $1"; fi
+  die "Cannot load $1: $PAGE_ERROR"
+}
+
+# Posts of $BODY, or die
+require_posts() {
+  require_ok "$1"
+  jq -e "$JQ_LIB is_post_list" "$BODY" >/dev/null 2>&1 || die "$1: the server did not answer with a list of messages"
+}
+
 # --- Unread -----------------------------------------------------------------
 
 UNREAD="" COLLAPSED=false
@@ -840,7 +962,11 @@ UNREAD="" COLLAPSED=false
 load_collapsed_setting() {
   local value=""
   api GET "/users/me/preferences/display_settings/name/collapsed_reply_threads"
-  if api_ok; then value=$(jq -r '.value // empty' "$BODY"); fi
+  # The server answers 400 when this preference was never set.
+  if [[ "$HTTP_CODE" != 400 && "$HTTP_CODE" != 404 ]]; then
+    require_ok "Cannot load your display settings"
+    value=$(jq -r '.value // empty' "$BODY")
+  fi
   api GET "/config/client?format=old"
   require_ok "Cannot load the server settings"
   COLLAPSED=$(jq -r --arg pref "$value" '(.CollapsedThreads // "disabled") as $s
@@ -961,7 +1087,7 @@ cmd_read_all() {
 # --- Digest and notifications -----------------------------------------------
 
 cmd_digest() {
-  local cutoff since out id before
+  local cutoff since out id hidden=false
   parse_args 0 "--since --output --team" "$@"
   since=$(parse_duration --since "${OPT_SINCE:-24h}") || exit 2
   if [[ -n "$OPT_OUTPUT" && -e "$OPT_OUTPUT" ]]; then die "$OPT_OUTPUT already exists"; fi
@@ -974,16 +1100,14 @@ cmd_digest() {
   : > "$TMP_DIR/recent"
   for id in $(jq -r --argjson c "$cutoff" '.[] | select(.last_post_at >= $c) | .id' "$CHANNELS"); do
     # Page by page: with `since`, the server returns 1000 messages at most, in any order.
-    before=""
-    while true; do
-      fetch "/channels/$id/posts?per_page=200${before:+&before=$before}" "recent messages"
-      jq -c "$JQ_LIB"' .posts as $p | .order[] | $p[.]
-        | select(.create_at >= $c and (.delete_at // 0) == 0 and .user_id != $me)
-        | select(is_system | not)' --arg me "$ME_ID" --argjson c "$cutoff" "$BODY" >> "$TMP_DIR/recent"
-      if jq -e --argjson c "$cutoff" '(.order | length) == 0 or .posts[.order | last].create_at < $c' \
-        "$BODY" >/dev/null; then break; fi
-      before=$(jq -r "$JQ_LIB next_page" "$BODY")
+    open_channel "$id"
+    while next_page; do
+      jq -c "$JQ_LIB"' select(.create_at >= $c and (.delete_at // 0) == 0 and .user_id != $me)
+        | select(is_system | not)' --arg me "$ME_ID" --argjson c "$cutoff" "$TMP_DIR/page" >> "$TMP_DIR/recent"
+      if [[ "$PAGE_OLDEST" -lt "$cutoff" ]]; then break; fi
     done
+    require_history "recent messages"
+    if [[ "$PAGE_HIDDEN" -ge "$cutoff" ]]; then hidden=true; fi
   done
   jq -s 'map(.user_id) | unique' "$TMP_DIR/recent" > "$TMP_DIR/authors"
   load_users "$TMP_DIR/authors"
@@ -1004,7 +1128,7 @@ cmd_digest() {
               + (if .mentioned then " (mention)" else "" end)
               + " [link](\($url)/\(.channel.team_name)/pl/\(.id))",
               (.message | clean | split("\n")[] | "  > " + .),
-              ((.metadata.files // [])[] | "  > Attachment: \(.name | clean)")), "")' \
+              (attachments | "  > Attachment: \(.name | clean)")), "")' \
     --arg me "$ME_NAME" --arg url "$MM_SERVER" --arg since "${OPT_SINCE:-24h}" \
     --slurpfile members "$TMP_DIR/members" --slurpfile channels "$CHANNELS" --slurpfile users "$USERS" \
     "$TMP_DIR/recent" > "$out"
@@ -1014,6 +1138,7 @@ cmd_digest() {
   else
     cat "$out"
   fi
+  if [[ "$hidden" == true ]]; then die "The server hides part of these messages: the digest is incomplete."; fi
 }
 
 # notify TITLE TEXT
@@ -1043,6 +1168,9 @@ watch_round() {
   for id in $(jq -r --argjson t "$WATCH_SEEN" '.[] | select(.last_post_at > $t) | .id' "$TMP_DIR/watched"); do
     api GET "/channels/$id/posts?since=$WATCH_SEEN"
     api_ok || return 1
+    if jq -e '(.order | length) >= 1000' "$BODY" >/dev/null 2>&1; then
+      warn "Too many new messages at once in a channel: some alerts may be missing."
+    fi
     jq -c "$JQ_LIB"' ($keywords | ascii_downcase | split("\n") | map(select(. != ""))) as $words
       | ($watched[0][] | select(.id == $id)) as $channel
       | .posts[] | select(.create_at > $from and .create_at <= $to and .user_id != $me_id)
@@ -1104,18 +1232,24 @@ read_text() {
   [[ "$TEXT" == *[![:space:]]* ]] || die "The message is empty"
 }
 
-# Like resolve_channel, but opens the direct channel of a @user if needed.
+# Like resolve_channel, but opens the direct channel of a @user if needed. A dry run
+# only checks that the user exists.
 resolve_target() {
-  local user_id
+  local name user_id
   if find_channel "$1"; then return 0; fi
   [[ "$1" == @?* ]] || die "No channel '$1' among yours. See '$PROG channels'."
   CHANNEL_LABEL="$1"
-  fetch "/users/username/$(jq -rn --arg u "${1#@}" '$u | @uri')" "user $1"
-  user_id=$(jq -r '.id' "$BODY")
+  name=$(jq -rn --arg u "${1#@}" '$u | ascii_downcase')
+  fetch "/users/username/$(jq -rn --arg u "$name" '$u | @uri')" "user $1"
+  user_id=$(jq -r --arg u "$name" 'select((.username | ascii_downcase) == $u) | .id' "$BODY" 2>/dev/null) || user_id=""
+  [[ ${#user_id} -eq 26 ]] || die "Cannot load user $1: unexpected answer from the server"
+  if [[ "$OPT_DRY_RUN" == true ]]; then return 0; fi
   jq -n --arg a "$ME_ID" --arg b "$user_id" '[$a, $b]' > "$TMP_DIR/direct"
   api POST "/channels/direct" "$TMP_DIR/direct"
   require_ok "Cannot open a direct channel with $1"
-  CHANNEL_ID=$(jq -r '.id' "$BODY")
+  CHANNEL_ID=$(jq -r --arg a "$ME_ID" --arg b "$user_id" '
+    select(.type == "D" and (.name | split("__") | sort) == ([$a, $b] | sort)) | .id' "$BODY" 2>/dev/null) || CHANNEL_ID=""
+  [[ ${#CHANNEL_ID} -eq 26 ]] || die "Cannot open a direct channel with $1: unexpected answer from the server"
 }
 
 cmd_send() {
@@ -1136,7 +1270,7 @@ cmd_send() {
   if [[ ${#FILES[@]} -gt 0 ]]; then
     for file in "${FILES[@]}"; do
       upload_file "$CHANNEL_ID" "$file"
-      jq -r '.file_infos[0].id' "$BODY" >> "$TMP_DIR/file_ids"
+      jq -er '.file_infos[0].id' "$BODY" >> "$TMP_DIR/file_ids" || die "Cannot upload $file: unexpected answer from the server"
     done
   fi
   # The server drops duplicates of a pending_post_id, so a retry cannot post twice.
@@ -1149,18 +1283,33 @@ cmd_send() {
   echo "Sent to $CHANNEL_LABEL"
 }
 
+# Your scheduled messages, in $TMP_DIR/report.
+load_scheduled() {
+  local id
+  : > "$TMP_DIR/scheduled"
+  while IFS=$'\t' read -r -u 3 id _; do
+    fetch "/posts/scheduled/team/$id?includeDirectChannels=true" "your scheduled messages"
+    jq -c --arg id "$id" 'if has($id) then .[] | arrays | .[] else error("no list") end' "$BODY" \
+      >> "$TMP_DIR/scheduled" 2>/dev/null || die "Cannot load your scheduled messages: unexpected answer from the server"
+  done 3< <(selected_teams)
+  jq -s --slurpfile channels "$CHANNELS" '($channels[0] | map({(.id): .label}) | add // {}) as $c
+    | unique_by(.id) | sort_by(.scheduled_at)
+    | map({id, scheduled_at, channel: ($c[.channel_id] // .channel_id), message})' \
+    "$TMP_DIR/scheduled" > "$TMP_DIR/report"
+}
+
+print_scheduled() {
+  jq -r "$JQ_LIB"' .[] | [.id, (.scheduled_at | local_day), (.channel | clean),
+    (.message | clean | gsub("\n"; " ") | .[:60])] | @tsv' "$1" | table
+}
+
 cmd_schedule() {
-  local at id
-  parse_args -1 "--at --in --team --json --cancel" "$@"
+  local at
+  parse_args -1 "--at --in --team --json --cancel --dry-run --yes" "$@"
   if [[ -n "$OPT_CANCEL" ]]; then
     [[ ${#ARGS[@]} -eq 0 && "$OPT_CANCEL" =~ ^[a-z0-9]{26}$ ]] || usage_error "--cancel needs the ID of a scheduled message"
-    connect
-    api DELETE "/posts/schedule/$OPT_CANCEL"
-    require_ok "Cannot cancel"
-    echo "Cancelled."
-    return 0
-  fi
-  if [[ ${#ARGS[@]} -gt 0 ]]; then
+    require_consent_possible
+  elif [[ ${#ARGS[@]} -gt 0 ]]; then
     at=$(parse_when) || exit 2
     read_text
   elif [[ -n "$OPT_AT$OPT_IN" ]]; then
@@ -1172,6 +1321,10 @@ cmd_schedule() {
   load_channels
   if [[ ${#ARGS[@]} -gt 0 ]]; then
     resolve_target "${ARGS[0]}"
+    if [[ "$OPT_DRY_RUN" == true ]]; then
+      info "Dry run: message for $CHANNEL_LABEL at $(jq -nr "$JQ_LIB"" $at * 1000 | local_day"), nothing scheduled."
+      return 0
+    fi
     printf '%s' "$TEXT" | jq -Rs --arg c "$CHANNEL_ID" --arg u "$ME_ID" --argjson at "$at" \
       '{channel_id: $c, user_id: $u, message: ., scheduled_at: ($at * 1000)}' > "$TMP_DIR/post"
     api POST "/posts/schedule" "$TMP_DIR/post"
@@ -1179,22 +1332,22 @@ cmd_schedule() {
     echo "Scheduled for $(jq -nr "$JQ_LIB"" $at * 1000 | local_day") to $CHANNEL_LABEL"
     return 0
   fi
-  : > "$TMP_DIR/scheduled"
-  while IFS=$'\t' read -r -u 3 id _; do
-    fetch "/posts/scheduled/team/$id?includeDirectChannels=true" "your scheduled messages"
-    jq -c '.[] | arrays | .[]' "$BODY" >> "$TMP_DIR/scheduled"
-  done 3< <(selected_teams)
-  jq -s --slurpfile channels "$CHANNELS" '($channels[0] | map({(.id): .label}) | add // {}) as $c
-    | unique_by(.id) | sort_by(.scheduled_at)
-    | map({id, scheduled_at, channel: ($c[.channel_id] // .channel_id), message})' \
-    "$TMP_DIR/scheduled" > "$TMP_DIR/report"
-  if [[ "$OPT_JSON" == true ]]; then
+  load_scheduled
+  if [[ -n "$OPT_CANCEL" ]]; then
+    jq --arg id "$OPT_CANCEL" 'map(select(.id == $id))' "$TMP_DIR/report" > "$TMP_DIR/cancel"
+    [[ "$(jq 'length' "$TMP_DIR/cancel")" == 1 ]] || die "No scheduled message has the ID $OPT_CANCEL. See '$PROG schedule'."
+    print_scheduled "$TMP_DIR/cancel"
+    if [[ "$OPT_DRY_RUN" == true ]]; then info "Dry run: 1 scheduled message to cancel, nothing changed."; return 0; fi
+    confirm y "Cancel this scheduled message? [y/N] " || return 0
+    api DELETE "/posts/schedule/$OPT_CANCEL"
+    require_ok "Cannot cancel"
+    echo "Cancelled."
+  elif [[ "$OPT_JSON" == true ]]; then
     cat "$TMP_DIR/report"
   elif [[ "$(jq 'length' "$TMP_DIR/report")" == 0 ]]; then
     echo "Nothing scheduled."
   else
-    jq -r "$JQ_LIB"' .[] | [.id, (.scheduled_at | local_day), (.channel | clean),
-      (.message | clean | gsub("\n"; " ") | .[:60])] | @tsv' "$TMP_DIR/report" | table
+    print_scheduled "$TMP_DIR/report"
   fi
 }
 
@@ -1242,10 +1395,12 @@ cmd_saved() {
   load_channels
   : > "$TMP_DIR/found"
   while true; do
-    fetch "/users/me/posts/flagged?page=$page&per_page=200" "your saved messages"
+    api GET "/users/me/posts/flagged?page=$page&per_page=200"
+    require_posts "Cannot load your saved messages"
     size=$(jq '.order | length' "$BODY")
+    # A page may be short: the server leaves out the channels you cannot read anymore.
+    if [[ "$size" -eq 0 ]]; then break; fi
     jq -c '.posts as $p | .order[] | $p[.]' "$BODY" >> "$TMP_DIR/found"
-    if [[ "$size" -lt 200 ]]; then break; fi
     page=$((page + 1))
   done
   jq -s 'unique_by(.id) | sort_by(-.create_at)' "$TMP_DIR/found" > "$TMP_DIR/results"
@@ -1264,7 +1419,7 @@ cmd_search() {
   : > "$TMP_DIR/found"
   while IFS=$'\t' read -r -u 3 id _; do
     api POST "/teams/$id/posts/search" "$TMP_DIR/terms"
-    require_ok "Search failed"
+    require_posts "Search failed"
     jq -c '(.posts // {})[]' "$BODY" >> "$TMP_DIR/found"
   done 3< <(selected_teams)
   # Direct messages come back once per team.
@@ -1274,37 +1429,34 @@ cmd_search() {
 
 # Every message of CHANNEL_ID, newest first, in $TMP_DIR/posts.
 read_history() {
-  local count=0 before="" size
+  local count=0
   : > "$TMP_DIR/posts"
-  while true; do
-    fetch "/channels/$CHANNEL_ID/posts?per_page=200${before:+&before=$before}" "messages of $CHANNEL_LABEL"
-    size=$(jq '.order | length' "$BODY")
-    if [[ "$size" -eq 0 ]]; then break; fi
-    jq -c "$JQ_LIB"' .posts as $p | .order[] | $p[.]
-      | select((.delete_at // 0) == 0 and (is_system | not))' "$BODY" >> "$TMP_DIR/posts"
-    before=$(jq -r "$JQ_LIB next_page" "$BODY")
-    count=$((count + size))
+  open_channel "$CHANNEL_ID"
+  while next_page; do
+    jq -c "$JQ_LIB"' select((.delete_at // 0) == 0 and (is_system | not))' "$TMP_DIR/page" >> "$TMP_DIR/posts"
+    count=$((count + $(count_lines "$TMP_DIR/page")))
     progress "Reading $CHANNEL_LABEL: $count messages"
   done
+  require_history "messages of $CHANNEL_LABEL"
   progress_end
-  if jq -e '(.first_inaccessible_post_time // 0) != 0' "$BODY" >/dev/null; then
-    warn "The server hides part of its older history: the result is incomplete."
-  fi
 }
 
-# Attachments of the posts in a JSON lines file: file ID, post ID, root ID (or -)
-# and a file name that is unique, sortable and safe. The server leaves a file out of
-# the metadata when it fails to look it up: it is still listed, by its ID.
+# After the work: what the server let us read was not everything.
+require_whole_history() {
+  [[ "$PAGE_HIDDEN" -eq 0 ]] || die "The server hides part of the older history of $CHANNEL_LABEL: the result is incomplete."
+}
+
+# Attachments of the posts in a JSON lines file: file ID, post ID, root ID (or -),
+# size (or -) and a file name that is unique, sortable and safe.
 list_files() {
-  jq -r "$JQ_LIB"' . as $post | (.metadata.files // []) as $known
-    | ($known + ((.file_ids // []) - [$known[].id] | map({id: ., name: "unnamed"})))[]
-    | [.id, $post.id, (if ($post.root_id // "") == "" then "-" else $post.root_id end),
+  jq -r "$JQ_LIB"' . as $post | attachments
+    | [.id, $post.id, (if ($post.root_id // "") == "" then "-" else $post.root_id end), (.size // "-"),
        ($post.create_at / 1000 | floor | strftime("%Y%m%d-%H%M%S")) + "_" + .id[:8] + "_"
        + (.name | clean | gsub("[/\\\\\n\t]"; "_") | if length > 50 then .[-50:] else . end)] | @tsv' "$1"
 }
 
 cmd_download_files() {
-  local dir id name index=0 total new=0 failed=0
+  local dir id name size index=0 total new=0 failed=0
   parse_args 1 "--mine --output --team" "$@"
   [[ ${#ARGS[@]} -eq 1 ]] || usage_error "download-files needs a channel"
   connect
@@ -1320,23 +1472,26 @@ cmd_download_files() {
   fi
   list_files "$TMP_DIR/posts" | sort -u > "$TMP_DIR/files"
   total=$(count_lines "$TMP_DIR/files")
-  if [[ "$total" -eq 0 ]]; then echo "No attachment in $CHANNEL_LABEL."; return 0; fi
+  if [[ "$total" -eq 0 ]]; then echo "No attachment in $CHANNEL_LABEL."; require_whole_history; return 0; fi
   mkdir -p "$dir"
-  while IFS=$'\t' read -r -u 3 id _ _ name; do
+  while IFS=$'\t' read -r -u 3 id _ _ size name; do
     index=$((index + 1))
     progress "Downloading $index/$total"
-    if [[ -e "$dir/$name" ]]; then continue; fi
-    if download_file "$id" "$dir/$name"; then
+    if [[ -e "$dir/$name" ]]; then
+      if [[ "$size" == - || "$(wc -c < "$dir/$name" | tr -d ' ')" == "$size" ]]; then continue; fi
+      FILE_ERROR="already there with another size, move it away to download it again"
+    elif save_file "$id" "$dir/$name" "$size"; then
       new=$((new + 1))
-    else
-      progress_end
-      warn "$name: HTTP $HTTP_CODE"
-      failed=$((failed + 1))
+      continue
     fi
+    progress_end
+    warn "$name: $FILE_ERROR"
+    failed=$((failed + 1))
   done 3< "$TMP_DIR/files"
   progress_end
   echo "Downloaded $new new file(s) of $total to $dir"
   [[ "$failed" -eq 0 ]] || die "$failed file(s) could not be downloaded"
+  require_whole_history
 }
 
 cmd_export() {
@@ -1363,7 +1518,7 @@ cmd_export() {
       jq -r "$JQ_LIB"' "**@\(.username)** · \(.create_at | day) UTC"
         + (if (.root_id // "") != "" then " · reply" else "" end), "",
         (.message | clean), "",
-        ((.metadata.files // [])[] | "- Attachment: \(.name | clean)", "")' "$out.jsonl"
+        (attachments | "- Attachment: \(.name | clean)", "")' "$out.jsonl"
     } > "$out.md"
   fi
   if [[ -n "$OPT_OUTPUT" ]]; then
@@ -1372,6 +1527,7 @@ cmd_export() {
   else
     cat "$out.$format"
   fi
+  require_whole_history
 }
 
 # --- Status and notifications -----------------------------------------------
@@ -1478,7 +1634,7 @@ set_mute() {
 # --- Joining and sessions ---------------------------------------------------
 
 cmd_join() {
-  local id team page size name label pattern joined=0 failed=0 total asks=false matched
+  local id team page size name label pattern joined=0 failed=0 total asks=false missing=0
   parse_args -1 "--team --dry-run --yes" "$@"
   [[ ${#ARGS[@]} -ge 1 ]] || usage_error "join needs the name of a channel"
   for pattern in "${ARGS[@]}"; do case "$pattern" in *[*?[]*) asks=true ;; esac; done
@@ -1503,25 +1659,33 @@ cmd_join() {
   : > "$TMP_DIR/matches"
   for pattern in "${ARGS[@]}"; do
     pattern="${pattern#\~}"
-    matched=false
+    : > "$TMP_DIR/matched"
     while IFS=$'\t' read -r -u 3 id name label _; do
       # shellcheck disable=SC2053 # a pattern on purpose
-      if [[ "$name" == $pattern || "$label" == $pattern ]]; then
-        printf '%s\t%s\n' "$id" "$label" >> "$TMP_DIR/matches"
-        matched=true
-      fi
+      if [[ "$name" == $pattern || "$label" == $pattern ]]; then printf '%s\t%s\n' "$id" "$label" >> "$TMP_DIR/matched"; fi
     done 3< "$TMP_DIR/public"
-    if [[ "$matched" == false ]]; then warn "No public channel to join matches '$pattern'"; fi
+    total=$(count_lines "$TMP_DIR/matched")
+    if [[ "$total" -eq 0 ]]; then
+      warn "No public channel to join matches '$pattern'"
+      missing=$((missing + 1))
+    fi
+    # The same plain name may exist in two teams.
+    case "$pattern" in *[*?[]*) : ;; *)
+      if [[ "$total" -gt 1 ]]; then
+        die "Several channels match '$pattern', use one of: $(cut -f2 "$TMP_DIR/matched" | paste -sd ' ' -)"
+      fi ;;
+    esac
+    cat "$TMP_DIR/matched" >> "$TMP_DIR/matches"
   done
   sort -u "$TMP_DIR/matches" > "$TMP_DIR/targets"
   total=$(count_lines "$TMP_DIR/targets")
   [[ "$total" -gt 0 ]] || die "Nothing to join"
-  # The same plain name may exist in two teams.
-  if [[ "$asks" == false && "$total" -gt ${#ARGS[@]} ]]; then
-    die "Several channels match, use one of: $(cut -f2 "$TMP_DIR/targets" | paste -sd ' ' -)"
-  fi
   if [[ "$asks" == true || "$OPT_DRY_RUN" == true ]]; then cut -f2 "$TMP_DIR/targets"; fi
-  if [[ "$OPT_DRY_RUN" == true ]]; then info "Dry run: $total channel(s) to join, nothing changed."; return 0; fi
+  if [[ "$OPT_DRY_RUN" == true ]]; then
+    info "Dry run: $total channel(s) to join, nothing changed."
+    [[ "$missing" -eq 0 ]] || die "$missing name(s) match no channel to join"
+    return 0
+  fi
   if [[ "$asks" == true ]]; then confirm y "Join these $total channel(s)? [y/N] " || return 0; fi
   jq -n --arg u "$ME_ID" '{user_id: $u}' > "$TMP_DIR/member"
   while IFS=$'\t' read -r -u 3 id label; do
@@ -1535,7 +1699,7 @@ cmd_join() {
     fi
   done 3< "$TMP_DIR/targets"
   echo "Joined $joined channel(s)."
-  [[ "$failed" -eq 0 ]] || die "$failed channel(s) could not be joined"
+  [[ "$((failed + missing))" -eq 0 ]] || die "$((failed + missing)) name(s) or channel(s) could not be joined"
 }
 
 cmd_sessions() {
@@ -1543,32 +1707,31 @@ cmd_sessions() {
   parse_args 0 "--json --revoke --inactive --dry-run --yes" "$@"
   if [[ -n "$OPT_REVOKE" ]]; then
     [[ "$OPT_REVOKE" =~ ^[a-z0-9]{26}$ && -z "$OPT_INACTIVE" ]] || usage_error "--revoke needs the ID of a session"
+    require_consent_possible
   elif [[ -n "$OPT_INACTIVE" ]]; then
     is_days "$OPT_INACTIVE" || usage_error "--inactive needs a number of days"
     require_consent_possible
   fi
   connect
-  if [[ -n "$OPT_REVOKE" ]]; then
-    printf '%s\n' "$OPT_REVOKE" > "$TMP_DIR/targets"
-  else
-    fetch "/users/me/sessions" "your sessions"
-    jq --arg days "$OPT_INACTIVE" 'map({id, last_activity_at, create_at, expires_at,
-        type: (if .props.type == "UserAccessToken" then "access token"
-          elif (.device_id // "") != "" or .props.isMobile == "true" then "mobile" else "web" end),
-        device: ([.props.browser, .props.os, .props.platform] | map(select(. != null and . != "")) | unique | join(", "))})
-      | map(select($days == "" or (.type != "access token"
-          and .last_activity_at < (now - ($days | if . == "" then 0 else tonumber end) * 86400) * 1000)))
-      | sort_by(-.last_activity_at)' "$BODY" > "$TMP_DIR/report"
-    if [[ "$OPT_JSON" == true && -z "$OPT_INACTIVE" ]]; then cat "$TMP_DIR/report"; return 0; fi
-    jq -r "$JQ_LIB"' .[] | [.id, (.last_activity_at | local_day), .type,
-      (.device | clean | if . == "" then "-" else . end)] | @tsv' "$TMP_DIR/report" | table
-    if [[ -z "$OPT_INACTIVE" ]]; then return 0; fi
-    total=$(jq 'length' "$TMP_DIR/report")
-    if [[ "$total" -eq 0 ]]; then echo "No session unused for $OPT_INACTIVE days."; return 0; fi
-    if [[ "$OPT_DRY_RUN" == true ]]; then info "Dry run: $total session(s) to revoke, nothing changed."; return 0; fi
-    confirm y "Log out these $total session(s)? [y/N] " || return 0
-    jq -r '.[].id' "$TMP_DIR/report" > "$TMP_DIR/targets"
-  fi
+  fetch "/users/me/sessions" "your sessions"
+  jq --arg days "$OPT_INACTIVE" --arg only "$OPT_REVOKE" 'map({id, last_activity_at, create_at, expires_at,
+      type: (if .props.type == "UserAccessToken" then "access token"
+        elif (.device_id // "") != "" or .props.isMobile == "true" then "mobile" else "web" end),
+      device: ([.props.browser, .props.os, .props.platform] | map(select(. != null and . != "")) | unique | join(", "))})
+    | map(select($only == "" or .id == $only))
+    | map(select($days == "" or (.type != "access token" and (.last_activity_at | type) == "number"
+        and .last_activity_at < (now - ($days | if . == "" then 0 else tonumber end) * 86400) * 1000)))
+    | sort_by(-.last_activity_at)' "$BODY" > "$TMP_DIR/report"
+  total=$(jq 'length' "$TMP_DIR/report")
+  if [[ -n "$OPT_REVOKE" && "$total" -ne 1 ]]; then die "You have no session with the ID $OPT_REVOKE. See '$PROG sessions'."; fi
+  if [[ "$OPT_JSON" == true && -z "$OPT_INACTIVE$OPT_REVOKE" ]]; then cat "$TMP_DIR/report"; return 0; fi
+  jq -r "$JQ_LIB"' .[] | [.id, (.last_activity_at | local_day), .type,
+    (.device | clean | if . == "" then "-" else . end)] | @tsv' "$TMP_DIR/report" | table
+  if [[ -z "$OPT_INACTIVE$OPT_REVOKE" ]]; then return 0; fi
+  if [[ "$total" -eq 0 ]]; then echo "No session unused for $OPT_INACTIVE days."; return 0; fi
+  if [[ "$OPT_DRY_RUN" == true ]]; then info "Dry run: $total session(s) to revoke, nothing changed."; return 0; fi
+  confirm y "Log out $total session(s)? [y/N] " || return 0
+  jq -r '.[].id' "$TMP_DIR/report" > "$TMP_DIR/targets"
   while IFS= read -r -u 3 id; do
     jq -n --arg id "$id" '{session_id: $id}' > "$TMP_DIR/session"
     api POST "/users/me/sessions/revoke" "$TMP_DIR/session"
@@ -1592,6 +1755,7 @@ cmd_leave_channels() {
   jq -r --argjson days "$OPT_INACTIVE" --argjson private "$OPT_INCLUDE_PRIVATE" "$JQ_LIB"'
     ((now - $days * 86400) * 1000) as $cutoff
     | .[] | select(.type == "O" or (.type == "P" and $private)) | select(.name != "town-square")
+    | select((.last_post_at | type) == "number" and (.create_at | type) == "number")
     | ([.last_post_at, .create_at] | max) as $last | select($last < $cutoff)
     | [.id, .label, ($last | day)] | @tsv' "$CHANNELS" > "$TMP_DIR/targets"
   total=$(count_lines "$TMP_DIR/targets")
@@ -1621,19 +1785,21 @@ cmd_leave_channels() {
 add_hidden_teams() {
   local id
   api GET "/users/me/teams/unread"
-  api_ok || return 0
+  if ! api_ok; then warn "Cannot look for archived teams (HTTP $HTTP_CODE): some may be missing."; return 0; fi
   for id in $(jq -r --slurpfile t "$TEAMS" '[.[].team_id] - [$t[0][].id] | unique[]' "$BODY"); do
     api GET "/teams/$id"
     if api_ok; then
       jq --slurpfile t "$TEAMS" '$t[0] + [.]' "$BODY" > "$TMP_DIR/teams.new"
       mv "$TMP_DIR/teams.new" "$TEAMS"
+    else
+      warn "Cannot load the team $id (HTTP $HTTP_CODE), it is left out."
     fi
   done
 }
 
 cmd_leave_team() {
   local choice="" total
-  parse_args 1 "--yes" "$@"
+  parse_args 1 "--dry-run --yes" "$@"
   if [[ ${#ARGS[@]} -eq 0 && "$OPT_YES" == true ]]; then usage_error "--yes needs a team name"; fi
   require_consent_possible
   connect
@@ -1646,10 +1812,11 @@ cmd_leave_team() {
     if [[ "$total" -eq 0 ]]; then echo "You are in no team."; return 0; fi
     jq -r "$JQ_LIB"' to_entries[] | "\(.key + 1)) \(.value.display_name | clean) (\(.value.name))"' "$TEAMS"
     read -r -p "Team to leave (1-$total, empty to cancel): " choice || true
-    if [[ -z "$choice" ]]; then info "Cancelled."; return 0; fi
+    if [[ -z "$choice" ]]; then info "Not confirmed, nothing changed."; return 0; fi
     [[ "$choice" =~ ^[1-9][0-9]{0,3}$ && "$choice" -le "$total" ]] || die "Invalid choice: $choice"
     resolve_team "$(jq -r --argjson i "$choice" '.[$i - 1].id' "$TEAMS")"
   fi
+  if [[ "$OPT_DRY_RUN" == true ]]; then info "Dry run: would leave the team $TEAM_NAME, nothing changed."; return 0; fi
   confirm y "Leave the team $TEAM_NAME and all its channels? [y/N] " || return 0
   api DELETE "/teams/$TEAM_ID/members/$ME_ID"
   require_ok "Cannot leave $TEAM_NAME"
@@ -1669,28 +1836,119 @@ blank_post() {
   api_ok && jq -e --arg m "$BLANK_TEXT" '.message == $m and ((.file_ids // []) | length) == 0' "$BODY" >/dev/null
 }
 
-# others_replied POST_ID: 0 when somebody else has a message in this thread, 1 when
-# nobody has, 2 when the thread could not be read (HTTP_CODE is then never 2xx).
-# Recent servers return threads by pages of 200, older ones in one piece.
-others_replied() {
-  local next=""
+# The checks below run right before a deletion. CHECK_ERROR says why one failed.
+CHECK_ERROR=""
+
+post_error() {
+  if [[ "$HTTP_CODE" == 404 ]]; then echo "not found: deleted in the meantime, or out of your reach"; else error_message; fi
+}
+
+# read_post ID: the post as it is now, in $TMP_DIR/current. 1 when it cannot be read.
+read_post() {
+  api GET "/posts/$1"
+  if ! api_ok; then CHECK_ERROR=$(post_error); return 1; fi
+  if ! jq -e --arg id "$1" '.id == $id and (.message | type) == "string" and (.delete_at // 0) == 0' "$BODY" >/dev/null 2>&1; then
+    CHECK_ERROR="unexpected answer to the check of the message"
+    return 1
+  fi
+  cp "$BODY" "$TMP_DIR/current"
+}
+
+# read_thread ROOT_ID: every message of the thread, one per line, in $TMP_DIR/thread.
+# 1 when anything suggests that some are missing. Recent servers return threads by
+# pages of 200, in order only when a direction is given; older ones in one piece.
+read_thread() {
+  local query="?direction=down" count=0 before
+  : > "$TMP_DIR/thread.raw"
+  CHECK_ERROR="the thread could not be read in full"
   while true; do
-    api GET "/posts/$1/thread$next"
-    if api_ok && ! jq -e '.posts | type == "object"' "$BODY" >/dev/null 2>&1; then HTTP_CODE="000"; fi
-    api_ok || return 2
-    if jq -e --arg me "$ME_ID" 'any(.posts[]; .user_id != $me and (.delete_at // 0) == 0)' "$BODY" >/dev/null; then return 0; fi
-    next=$(jq -r --arg root "$1" 'if .has_next == true
-      then [.posts[] | select(.id != $root)] | max_by([.create_at, .id])
-        | "?direction=down&fromPost=\(.id)&fromCreateAt=\(.create_at)" else empty end' "$BODY")
-    if [[ -z "$next" ]]; then return 1; fi
+    api GET "/posts/$1/thread$query"
+    if ! api_ok; then CHECK_ERROR=$(post_error); return 1; fi
+    jq -c --arg root "$1" "$JQ_LIB"'
+      if is_post_list and .posts[$root].id == $root and (.order | unique) == (.posts | keys)
+        and (.first_inaccessible_post_time // 0) == 0
+        and all(.posts[]; (.create_at | type) == "number" and (.id == $root or .root_id == $root))
+      then .posts[] else error("incomplete") end' "$BODY" >> "$TMP_DIR/thread.raw" 2>/dev/null || return 1
+    before="$count"
+    count=$(jq -s 'unique_by(.id) | length' "$TMP_DIR/thread.raw") || return 1
+    if ! jq -e '.has_next == true' "$BODY" >/dev/null; then break; fi
+    if [[ "$count" -le "$before" ]]; then return 1; fi
+    query=$(jq -r --arg root "$1" '[.posts[] | select(.id != $root)] | max_by([.create_at, .id])
+      | "?direction=down&fromPost=\(.id)&fromCreateAt=\(.create_at)"' "$BODY") || return 1
   done
+  jq -cs 'unique_by(.id)[] | select((.delete_at // 0) == 0)' "$TMP_DIR/thread.raw" > "$TMP_DIR/thread" || return 1
+  # The server also counts the replies.
+  jq -es --arg root "$1" '(map(select(.id == $root) | .reply_count // 0) | max) as $count
+    | (map(select(.id != $root)) | length) >= $count' "$TMP_DIR/thread" >/dev/null || return 1
+  jq -c --arg root "$1" 'select(.id == $root)' "$TMP_DIR/thread" > "$TMP_DIR/current" || return 1
+  if [[ ! -s "$TMP_DIR/current" ]]; then return 1; fi
+  CHECK_ERROR=""
+}
+
+# same_as_backup FINGERPRINT: $TMP_DIR/current was not edited since it was saved.
+same_as_backup() {
+  printf '%s' "$1" > "$TMP_DIR/saved"
+  jq -e --rawfile saved "$TMP_DIR/saved" "$JQ_LIB fingerprint == \$saved" "$TMP_DIR/current" >/dev/null
+}
+
+# find_unknown_replies ROOT_ID: the replies of $TMP_DIR/thread that are not backed up
+# as they are now, in $TMP_DIR/unknown (ID and fingerprint).
+find_unknown_replies() {
+  : > "$TMP_DIR/unknown"
+  jq -r --arg root "$1" "$JQ_LIB"' select(.id != $root) | [.id, fingerprint] | @tsv' "$TMP_DIR/thread" > "$TMP_DIR/replies" || return 1
+  if [[ ! -s "$TMP_DIR/replies" ]]; then return 0; fi
+  awk -F '\t' 'FILENAME == ARGV[1] { saved[$1] = $2; next } saved[$1] != $2' \
+    "$TMP_DIR/saved_ids" "$TMP_DIR/replies" > "$TMP_DIR/unknown"
+}
+
+# save_replies BACKUP_DIR: save the replies of $TMP_DIR/unknown, with their files.
+save_replies() {
+  local file_id size name
+  CHECK_ERROR="the replies could not be saved"
+  jq -c --rawfile ids "$TMP_DIR/unknown" '($ids | split("\n") | map(split("\t")[0])) as $ids | select(.id | IN($ids[]))' \
+    "$TMP_DIR/thread" > "$TMP_DIR/unsaved_replies" || return 1
+  if [[ "$OPT_SKIP_FILES" != true ]]; then
+    list_files "$TMP_DIR/unsaved_replies" > "$TMP_DIR/reply_files" || return 1
+    mkdir -p "$1/files" || return 1
+    while IFS=$'\t' read -r -u 4 file_id _ _ size name; do
+      if ! save_file "$file_id" "$1/files/$name" "$size"; then
+        CHECK_ERROR="cannot save $name from a reply: $FILE_ERROR"
+        return 1
+      fi
+    done 4< "$TMP_DIR/reply_files"
+  fi
+  cat "$TMP_DIR/unsaved_replies" >> "$1/thread-replies.jsonl" || return 1
+  cat "$TMP_DIR/unknown" >> "$TMP_DIR/saved_ids" || return 1
+  CHECK_ERROR=""
+}
+
+# check_target ID IS_ROOT FINGERPRINT BACKUP_DIR: 0 when the message, and all that
+# disappears with it, are backed up as they are now. 1 when it has a reply to keep,
+# 2 when it was edited since the backup, 3 when this could not be established.
+check_target() {
+  if [[ "$2" != true ]]; then
+    read_post "$1" || return 3
+    same_as_backup "$3" || return 2
+    return 0
+  fi
+  for _ in 1 2 3 4 5; do
+    read_thread "$1" || return 3
+    same_as_backup "$3" || return 2
+    find_unknown_replies "$1" || return 3
+    if [[ ! -s "$TMP_DIR/unknown" ]]; then return 0; fi
+    if [[ "$OPT_INCLUDE_THREADS" != true ]]; then return 1; fi
+    # Saving takes time: look at the thread once more afterwards.
+    save_replies "$4" || return 3
+  done
+  CHECK_ERROR="the thread keeps changing"
+  return 3
 }
 
 cmd_delete_messages() {
-  local cutoff=null out mine failed_log channel_id label before oldest_id oldest_at
+  local cutoff=null out mine failed_log channel_id label
   local index=0 channel_count scan_errors=0 hidden=false
   local total kept targets post_id is_root processed=0 deleted=0 skipped=0 errors=0
-  local file_id root_id name unsaved=0 blanks blanked=0 question=""
+  local file_id root_id size name unsaved=0 blanks blanked=0 question="" edited=0 fingerprint code incomplete=""
   parse_args 0 "--channel --before --include-threads --blank-threads --skip-files --team --dry-run --yes" "$@"
   if [[ "$OPT_INCLUDE_THREADS" == true && "$OPT_BLANK_THREADS" == true ]]; then
     usage_error "Choose either --include-threads or --blank-threads"
@@ -1724,42 +1982,37 @@ cmd_delete_messages() {
   # already been seen, even if the scan of the channel fails later on.
   while IFS=$'\t' read -r -u 3 channel_id label; do
     index=$((index + 1))
-    before=""
     progress "Scanning $index/$channel_count: $label"
-    while true; do
-      api GET "/channels/$channel_id/posts?per_page=200${before:+&before=$before}"
-      if ! api_ok; then
-        progress_end
-        if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot scan $label"; fi
-        warn "Cannot fully scan $label (HTTP $HTTP_CODE): $(error_message)"
-        scan_errors=$((scan_errors + 1))
-        break
-      fi
+    open_channel "$channel_id"
+    while next_page; do
       jq -c --arg me "$ME_ID" --arg channel "$label" --argjson cutoff "$cutoff" '
-        .posts as $p | .order[] | $p[.]
-        | select(.user_id == $me and (.delete_at // 0) == 0)
+        select(.user_id == $me and (.delete_at // 0) == 0)
         | select((.type // "") | startswith("system_") | not)
         | select($cutoff == null or .create_at < $cutoff)
-        | . + {channel_label: $channel}' "$BODY" >> "$mine"
+        | . + {channel_label: $channel}' "$TMP_DIR/page" >> "$mine"
       # Threads holding a reply we must keep: deleting the root would delete it.
       jq -r --arg me "$ME_ID" --argjson cutoff "$cutoff" '
         .posts[] | select((.root_id // "") != "" and (.delete_at // 0) == 0)
         | select(.user_id != $me or ($cutoff != null and .create_at >= $cutoff))
         | .root_id' "$BODY" >> "$TMP_DIR/protected"
-      if jq -e '(.first_inaccessible_post_time // 0) != 0' "$BODY" >/dev/null; then hidden=true; fi
-      IFS=$'\t' read -r oldest_id oldest_at < <(jq -r '.posts as $p | (.order | last) as $id
-        | if $id then [$id, $p[$id].create_at] else ["-", 0] end | @tsv' "$BODY")
-      if [[ "$oldest_id" == "-" || "$oldest_at" -lt "$ME_CREATED" ]]; then break; fi
-      before=$(jq -r "$JQ_LIB next_page" "$BODY")
+      if [[ "$PAGE_OLDEST" -lt "$ME_CREATED" ]]; then break; fi
     done
+    if [[ "$PAGE_HIDDEN" -gt 0 ]]; then hidden=true; fi
+    if [[ -n "$PAGE_ERROR" ]]; then
+      progress_end
+      if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot scan $label"; fi
+      warn "Cannot fully scan $label: $PAGE_ERROR"
+      scan_errors=$((scan_errors + 1))
+    fi
   done 3< "$TMP_DIR/scan"
   progress_end
 
-  jq -rs --rawfile protected "$TMP_DIR/protected" --argjson all "$OPT_INCLUDE_THREADS" '
+  # One line per message: ID, starts a thread, has other replies, is blank, fingerprint
+  jq -rs --rawfile protected "$TMP_DIR/protected" "$JQ_LIB"'
     ($protected | split("\n") | map({(.): true}) | add // {}) as $keep
     | unique_by(.id) | sort_by(-.create_at)[]
     | [.id, ((.root_id // "") == ""), ($keep[.id] // false),
-       (.message == $blank and ((.file_ids // []) | length) == 0)] | @tsv' --arg blank "$BLANK_TEXT" "$mine" > "$TMP_DIR/plan"
+       (.message == $blank and ((.file_ids // []) | length) == 0), fingerprint] | @tsv' --arg blank "$BLANK_TEXT" "$mine" > "$TMP_DIR/plan"
   total=$(count_lines "$TMP_DIR/plan")
   kept=$(awk -F '\t' '$3 == "true"' "$TMP_DIR/plan" | wc -l | tr -d ' ')
   if [[ "$OPT_INCLUDE_THREADS" == true ]]; then
@@ -1768,6 +2021,7 @@ cmd_delete_messages() {
     awk -F '\t' '$3 != "true"' "$TMP_DIR/plan" > "$TMP_DIR/targets"
   fi
   targets=$(count_lines "$TMP_DIR/targets")
+  cut -f1,5 "$TMP_DIR/targets" > "$TMP_DIR/saved_ids"
   : > "$TMP_DIR/blanks"
   if [[ "$OPT_BLANK_THREADS" == true ]]; then
     awk -F '\t' '$3 == "true" && $4 != "true"' "$TMP_DIR/plan" > "$TMP_DIR/blanks"
@@ -1780,18 +2034,28 @@ cmd_delete_messages() {
   if [[ "$OPT_BLANK_THREADS" == true ]]; then echo "To blank:                    $blanks"; fi
   echo "Backup:                      $out"
   if [[ "$kept" -gt 0 && "$OPT_INCLUDE_THREADS" == true ]]; then
-    warn "other replies in those $kept thread(s), including other people's, will be deleted too. They are not backed up."
+    warn "other replies in those $kept thread(s), including other people's, will be deleted too. They are saved first, in thread-replies.jsonl."
   elif [[ "$kept" -gt 0 && "$OPT_BLANK_THREADS" != true ]]; then
     echo "Those $kept message(s) are kept. --blank-threads empties them, --include-threads deletes them with their replies."
   fi
   if [[ "$scan_errors" -gt 0 ]]; then
-    warn "$scan_errors channel(s) could not be fully scanned: the counts are incomplete."
+    incomplete="$scan_errors channel(s) could not be fully scanned: some of your messages may be missing."
   fi
   if [[ "$hidden" == true ]]; then
     warn "The server hides part of its older history: those messages cannot be deleted here."
+    incomplete="${incomplete:-The scan is incomplete: the server hides part of its older history.}"
   fi
-  if [[ "$OPT_DRY_RUN" == true ]]; then echo "Dry run: nothing was deleted."; return 0; fi
-  if [[ "$((targets + blanks))" -eq 0 ]]; then echo "Nothing to delete."; return 0; fi
+  if [[ "$OPT_DRY_RUN" == true ]]; then
+    echo "Dry run: nothing was deleted."
+    [[ -z "$incomplete" ]] || die "$incomplete"
+    return 0
+  fi
+  if [[ "$((targets + blanks))" -eq 0 ]]; then
+    [[ -z "$incomplete" ]] || die "Found nothing to delete, but $incomplete"
+    echo "Nothing to delete."
+    return 0
+  fi
+  if [[ -n "$incomplete" ]]; then warn "$incomplete"; fi
   if [[ "$blanks" -gt 0 ]]; then question=" and blank $blanks"; fi
   confirm DELETE "Type DELETE to delete $targets message(s)$question, with their attachments, for everyone: " || return 0
 
@@ -1805,62 +2069,71 @@ cmd_delete_messages() {
       | select($t[.id])' "$mine" > "$TMP_DIR/posts"
     list_files "$TMP_DIR/posts" | sort -u > "$TMP_DIR/files"
     if [[ -s "$TMP_DIR/files" ]]; then mkdir -p "$out/files"; fi
-    while IFS=$'\t' read -r -u 3 file_id post_id root_id name; do
+    while IFS=$'\t' read -r -u 3 file_id post_id root_id size name; do
       progress "Saving the attachments: $name"
-      if ! download_file "$file_id" "$out/files/$name"; then
+      # Two files with one name: the second must not replace the first.
+      FILE_ERROR="another file has this name"
+      if [[ -e "$out/files/$name" ]] || ! save_file "$file_id" "$out/files/$name" "$size"; then
         progress_end
-        warn "Cannot save $name (HTTP $HTTP_CODE), its message is kept"
+        warn "Cannot save $name ($FILE_ERROR), its message is kept"
         printf '%s\n%s\n' "$post_id" "$root_id" >> "$TMP_DIR/unsaved"
       fi
     done 3< "$TMP_DIR/files"
     progress_end
   fi
 
-  while IFS=$'\t' read -r -u 3 post_id is_root _; do
+  # record_failure REASON
+  record_failure() {
+    if [[ "$HTTP_CODE" == 401 ]]; then progress_end; require_ok "Cannot go on"; fi
+    errors=$((errors + 1))
+    printf '%s\t%s\t%s\n' "$post_id" "$HTTP_CODE" "$1" >> "$failed_log"
+  }
+
+  while IFS=$'\t' read -r -u 3 post_id is_root _ _ fingerprint; do
     processed=$((processed + 1))
     progress "Deleting $processed/$targets, $errors error(s)"
     if grep -qxF -- "$post_id" "$TMP_DIR/unsaved"; then
       unsaved=$((unsaved + 1))
       continue
     fi
-    if [[ "$is_root" == true && "$OPT_INCLUDE_THREADS" != true ]]; then
-      # Someone may have replied since the scan.
-      if others_replied "$post_id"; then
+    # Much may have happened since the scan. Nothing is deleted on a doubt.
+    code=0
+    check_target "$post_id" "$is_root" "$fingerprint" "$out" || code=$?
+    case "$code" in
+      0)
+        api DELETE "/posts/$post_id"
+        if api_ok; then deleted=$((deleted + 1)); else record_failure "$(post_error)"; fi
+        ;;
+      1)
         if [[ "$OPT_BLANK_THREADS" == true ]]; then
-          printf '%s\n' "$post_id" >> "$TMP_DIR/blanks"
+          printf '%s\ttrue\ttrue\tfalse\t%s\n' "$post_id" "$fingerprint" >> "$TMP_DIR/blanks"
         else
           skipped=$((skipped + 1))
         fi
-        continue
-      fi
-    fi
-    # Delete only when the check above succeeded (or was not needed).
-    if [[ "$is_root" != true || "$OPT_INCLUDE_THREADS" == true ]] || api_ok; then
-      api DELETE "/posts/$post_id"
-    fi
-    case "$HTTP_CODE" in
-      2??|404) deleted=$((deleted + 1)) ;; # 404: already gone
-      401) progress_end; require_ok "Cannot delete" ;;
-      *)
-        errors=$((errors + 1))
-        printf '%s\t%s\t%s\n' "$post_id" "$HTTP_CODE" "$(error_message)" >> "$failed_log"
         ;;
+      2) edited=$((edited + 1)) ;;
+      *) record_failure "$CHECK_ERROR" ;;
     esac
   done 3< "$TMP_DIR/targets"
   progress_end
 
   processed=0
   blanks=$(count_lines "$TMP_DIR/blanks")
-  while IFS=$'\t' read -r -u 3 post_id _; do
+  while IFS=$'\t' read -r -u 3 post_id _ _ _ fingerprint; do
     processed=$((processed + 1))
     progress "Blanking $processed/$blanks, $errors error(s)"
     if grep -qxF -- "$post_id" "$TMP_DIR/unsaved"; then
       unsaved=$((unsaved + 1))
+    elif ! read_post "$post_id"; then
+      record_failure "$CHECK_ERROR"
+    elif ! same_as_backup "$fingerprint"; then
+      edited=$((edited + 1))
     elif blank_post "$post_id"; then
       blanked=$((blanked + 1))
-    elif [[ "$HTTP_CODE" != 404 ]]; then
-      errors=$((errors + 1))
-      printf '%s\t%s\tblank: %s\n' "$post_id" "$HTTP_CODE" "$(error_message)" >> "$failed_log"
+    elif api_ok; then
+      record_failure "blank: the server left some of its content"
+    else
+      record_failure "blank: $(post_error)"
     fi
   done 3< "$TMP_DIR/blanks"
   progress_end
@@ -1873,11 +2146,14 @@ cmd_delete_messages() {
   if [[ "$deleted" -gt 0 ]]; then
     info "They are hidden from everyone, not erased from the server: only an administrator can do that."
   fi
-  if [[ "$skipped" -gt 0 ]]; then echo "Kept $skipped message(s) that got a reply in the meantime."; fi
+  if [[ "$skipped" -gt 0 ]]; then echo "Kept $skipped message(s) with replies that came, or changed, since the scan."; fi
+  if [[ "$edited" -gt 0 ]]; then echo "Kept $edited message(s) edited since the backup. Run the command again."; fi
   if [[ "$unsaved" -gt 0 ]]; then
     echo "Kept $unsaved message(s) whose attachments could not be saved. --skip-files deletes them anyway."
   fi
   [[ "$errors" -eq 0 ]] || die "$errors message(s) could not be processed, see $failed_log"
+  [[ "$unsaved" -eq 0 ]] || die "$unsaved message(s) could not be backed up"
+  [[ -z "$incomplete" ]] || die "$incomplete"
 }
 
 # --- Administration ---------------------------------------------------------

@@ -53,12 +53,12 @@ The password is prompted, never passed as an argument. If your company uses SSO,
 | `leave-channels --inactive DAYS` | Leave channels where nobody posted for a while |
 | `leave-team [TEAM]` | Leave a team |
 | `delete-messages` | Back up then delete your own messages |
-| `sessions` | List your logged-in devices, or log them out |
+| `sessions [--revoke ID] [--inactive DAYS]` | List your logged-in devices, or log them out |
 | `user-edit USER` | Change a username, email, name, nickname or position |
 | `server-backup` | Back up the database and uploaded files of a server |
 | `server-cleanup --older-than DAYS` | Purge deleted posts from the database and set their files aside |
 
-`mattermost-helpers <command> --help` lists the options. A channel is a name, `team/name`, `@username` for a direct message, or a channel ID. `--json` is available on `whoami`, `unread`, `teams`, `channels`, `search`, `saved`, `schedule` and `sessions`. Homebrew installs the bash and zsh completions.
+`mattermost-helpers <command> --help` lists the options. A channel is a name, `team/name`, `@username` for a direct message, or a channel ID. `@username` never designates a channel, whatever the channel is called, and a name that fits several channels or teams is refused with the choices. `--json` is available on `whoami`, `unread`, `teams`, `channels`, `search`, `saved`, `schedule` and `sessions`. Homebrew installs the bash and zsh completions.
 
 ### Examples
 
@@ -93,12 +93,13 @@ mattermost-helpers delete-messages --channel dev --before 2025-01-01
 
 ## Before you delete
 
-- `delete-messages` saves your messages and their attachments in `./mattermost-backup-<date>/` first. A message whose attachment cannot be saved is kept, unless you pass `--skip-files`.
+- `delete-messages` saves your messages and their attachments in `./mattermost-backup-<date>/` first. A message whose attachment cannot be saved in full, size checked, is kept, unless you pass `--skip-files`.
+- Each message, and its thread when it starts one, is read again right before it is deleted. It is kept if it was edited or got a reply since the scan, yours included, or if the thread cannot be read in full.
 - Deleted messages and attachments disappear for everyone, you included, but Mattermost only hides them. They stay in the database, on the disk and in the backups of the server until an administrator erases them, for instance with `server-cleanup`. No script can do that from an ordinary account.
 - Copies that other people downloaded or reposted are not affected, and kept messages keep their attachments.
-- Deleting the first message of a thread deletes the whole thread, so messages that other people replied to are kept. `--blank-threads` replaces their text with "(message deleted)", removes their attachments and leaves the replies alone. The old version stays in the edit history, closed to other users but open to anyone logged in to your account. `--include-threads` deletes them **along with the replies**.
+- Deleting the first message of a thread deletes the whole thread, so messages that other people replied to are kept. `--blank-threads` replaces their text with "(message deleted)", removes their attachments and leaves the replies alone. The old version stays in the edit history, closed to other users but open to anyone logged in to your account. `--include-threads` deletes them **along with the replies**, new ones included, which are saved first in `thread-replies.jsonl`.
 - Only channels you are still in can be scanned. Delete before you leave.
-- Commands that delete or leave ask for confirmation, and refuse to run without a terminal unless you pass `--yes`. Try `--dry-run` first.
+- Commands that delete or leave ask for confirmation, and refuse to run without a terminal unless you pass `--yes`. This includes `schedule --cancel` and `sessions --revoke`. Try `--dry-run` first: it never changes anything on the server.
 
 ## On your own server
 
@@ -118,6 +119,8 @@ These two commands and `user-edit` are inspired by [essentialkaos/mattermost-scr
 ## Scripts and CI
 
 Set `MM_URL` and `MM_TOKEN` to skip `login`. The saved session lives in `~/.config/mattermost-helpers/config`, readable by you only; the token never appears in the process list.
+
+The exit code is 1 when a history could not be read in full, a file could not be saved, or a message could not be checked or deleted. When the server hides older messages because of its plan, `export` still writes the others, then fails. Messages that `delete-messages` keeps because of a reply or an edit are counted in its output and are not an error.
 
 ## Development
 

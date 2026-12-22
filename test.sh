@@ -73,6 +73,8 @@ offline() {
   expect 1 "Cannot read the file" send dev --file /nope
   expect 1 "Refusing" join '*'
   expect 1 "Refusing" sessions --inactive 30
+  expect 1 "Refusing" sessions --revoke "$post"
+  expect 1 "Refusing" schedule --cancel "$post"
   expect 2 "bash or zsh" completion fish
   expect 2 "Choose either" delete-messages --include-threads --blank-threads --dry-run
   run completion bash > "$WORK/completion.bash"
@@ -98,72 +100,174 @@ offline() {
 
 # --- Simulated server -------------------------------------------------------
 
-# What a healthy server cannot show: error pages, long threads, missing metadata.
-# MODE picks the fault; every write is logged in $WORK/writes.
+# What a healthy server cannot show: error pages, long threads, missing metadata,
+# replies that arrive at the worst moment. It pages, orders and deletes as Mattermost
+# does (SqlPostStore). MODE picks the messages and the fault. Every request that
+# changes something is logged in $WORK/writes.
 fake_server() {
   cat > "$WORK/server.py" <<'PY'
-import json, re, sys, time
+import json, os, re, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-work, me, bob = sys.argv[1], "a" * 26, "b" * 26
+work, me, bob, carol = sys.argv[1], "a" * 26, "b" * 26, "d" * 26
+names = {me: "alice", bob: "bob", carol: "carol"}
+team, dev, pdf = "t" * 26, "c" * 26, "f" * 26
 now = int(time.time() * 1000)
+old = 1700000000000
+login_page = "<html>Sign in</html>"
 
 def post(pid, user, at, root="", **more):
-    return {"id": pid.ljust(26, "0"), "user_id": user, "create_at": at, "delete_at": 0, "root_id": root,
-            "message": pid, "type": "", "channel_id": "c" * 26, **more}
+    return {"id": pid.ljust(26, "0"), "user_id": user, "create_at": at, "delete_at": 0, "root_id": root and root.ljust(26, "0"),
+            "message": pid, "type": "", "channel_id": dev, **more}
+
+def info(size=4096):
+    return {"id": pdf, "name": "report.pdf", "size": size}
+
+# Fields with an underscore steer the server and are not sent:
+#   _late: the message arrives after the scan; _now: its text by the time of the check
+def world(mode):
+    root = post("root", me, old)
+    with_file = lambda **meta: [post("file", me, old, file_ids=[pdf], metadata=meta)]
+    return {
+        "thread": lambda: [root] + [post(f"mine{i:04}", me, old + 1 + i, "root") for i in range(205)]
+                          + [post("late", bob, now, "root", _late=True)],
+        "own-reply": lambda: [root, post("late", me, now, "root", _late=True)],
+        "truncated": lambda: [root, post("late", bob, now, "root", _late=True)],
+        "short": lambda: [root, post("late", bob, now, "root", _late=True)],
+        "edited": lambda: [post("root", me, old, _now="second thoughts"), post("reply", me, old + 1, "root"),
+                           post("fresh", me, old + 2, _now="typo fixed")],
+        "edited-reply": lambda: [root, post("reply", me, old + 1, "root", _now="second thoughts")],
+        "shared": lambda: [root, post("reply", bob, old + 1, "root", file_ids=[pdf], metadata={"files": [info()]}),
+                           post("late", carol, now, "root", _late=True)],
+        "file": lambda: with_file(files=[info()]),
+        "file-page": lambda: with_file(files=[info()]),
+        "file-info": lambda: with_file(),
+        "file-unknown": lambda: with_file(),
+        "two": lambda: [post("first", me, old), post("second", me, old + 5000)],
+        "deep": lambda: [post(f"mine{i:04}", me, old + i) for i in range(250)],
+        # 201 messages in one millisecond: alone, then between others
+        "instant": lambda: [post(f"same{i:04}", me, old) for i in range(201)],
+        "instants": lambda: [post(f"before{i:04}", me, old - 9 + i) for i in range(5)]
+                            + [post(f"same{i:04}", me, old) for i in range(450)] + [post(f"after{i:04}", me, old + 1 + i) for i in range(30)],
+        "shuffled": lambda: [post(f"same{i:04}", me, old) for i in range(201)],
+        "busy": lambda: [post(f"busy{i:04}", bob, now - i * 10, message=f"@alice {i}") for i in range(1200)],
+    }.get(mode, lambda: [root])()
+
+def channels(mode):
+    def channel(cid, name, shown, kind="O"):
+        return {"id": cid * 26, "name": name, "display_name": shown, "type": kind, "team_id": "" if kind == "D" else team,
+                "last_post_at": 5 if mode == "stale" else now, "create_at": 1, "total_msg_count": 9}
+    found = [channel("c", "dev", "Dev")]
+    if mode == "names":
+        found += [channel("e", "impostor", "@bob"), channel("g", "support", "Old support"), channel("h", "support-2", "Support"),
+                  channel("i", f"{me}__{carol}", "", "D")]
+    return found
 
 def listing(posts, **more):
-    return {"order": [p["id"] for p in posts], "posts": {p["id"]: p for p in posts}, **more}
-
-root = post("root", me, now - 5000)
-thread = [root] + [post(f"mine{i:04}", me, now - 4000 + i, root["id"]) for i in range(250)]
-late = post("late", bob, now - 1000, root["id"])
-file_post = post("file", me, now - 5000, file_ids=["f" * 26], metadata={})
-busy = [post(f"busy{i:04}", bob, now - i * 10, message=f"@alice {i}") for i in range(1200)]
+    sent = [{k: v for k, v in p.items() if k[0] != "_"} for p in posts]
+    return {"order": [p["id"] for p in sent], "posts": {p["id"]: p for p in sent}, **more}
 
 class Handler(BaseHTTPRequestHandler):
+    mode, stamp, posts = "", 0, []
     def log_message(self, *args): pass
+    def load(self):
+        stamp = os.stat(work + "/mode").st_mtime_ns
+        if stamp != Handler.stamp:
+            Handler.stamp, Handler.mode = stamp, open(work + "/mode").read().strip()
+            Handler.posts = world(Handler.mode)
     def answer(self, body, code=200):
         data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+    def fault(self, path):
+        kind, _, where = self.mode.partition(" ")
+        if kind in ("forbidden", "html", "empty", "down", "missing") and re.search(where, path):
+            self.answer({"forbidden": {"message": "no access"}, "html": login_page, "empty": "", "down": {"message": "down"},
+                         "missing": {"message": "not found"}}[kind], {"forbidden": 403, "down": 503, "missing": 404}.get(kind, 200))
+            return True
+    def fresh(self, posts):
+        replies = lambda p: sum(1 for r in self.posts if r["root_id"] == p["id"])
+        return [{**p, "message": p.get("_now", p["message"]), "reply_count": replies(p)} for p in posts]
     def do_GET(self):
-        mode = open(work + "/mode").read().strip()
-        url = urlparse(self.path)
+        self.load()
+        mode, url = self.mode, urlparse(self.path)
         path, query = url.path[7:], {k: v[0] for k, v in parse_qs(url.query).items()}
-        if mode.startswith("forbidden ") and re.search(mode[10:], path): return self.answer({"message": "no access"}, 403)
-        if mode.startswith("html ") and re.search(mode[5:], path): return self.answer("<html>Sign in to the proxy</html>")
+        if self.fault(path): return
         if path == "/users/me": return self.answer({"id": me, "username": "alice", "create_at": 1})
-        if path == "/users/me/teams": return self.answer([{"id": "t" * 26, "name": "team", "display_name": "Team"}])
-        if path == "/users/me/channels":
-            return self.answer([{"id": "c" * 26, "name": "dev", "display_name": "Dev", "type": "O", "team_id": "t" * 26,
-                                 "last_post_at": now, "create_at": 1, "total_msg_count": 9}])
-        if path.endswith("/channels/members"): return self.answer([{"channel_id": "c" * 26, "msg_count": 9, "mention_count": 0,
+        if path == "/users/me/teams":
+            twin = [{"id": "u" * 26, "name": "team-2", "display_name": "team"}] if mode == "names" else []
+            return self.answer([{"id": team, "name": "team", "display_name": "Team A"}] + twin)
+        if path == "/users/me/channels": return self.answer(channels(mode))
+        if path.endswith("/channels/members"): return self.answer([{"channel_id": dev, "msg_count": 8, "mention_count": 0,
                                                                     "last_viewed_at": now, "notify_props": {}}])
         if path == "/config/client": return self.answer({"CollapsedThreads": "disabled"})
-        if path.endswith("/thread"):
-            if "fromPost" in query: return self.answer(listing([root] + thread[200:] + [late], has_next=False))
-            return self.answer(listing(thread[:200], has_next=True) if mode == "thread" else listing([root]))
-        if path.endswith("/posts"):
-            posts = {"files": [file_post], "digest": busy, "thread": thread[::-1]}.get(mode, [root])
-            if "since" in query: return self.answer(listing(posts[-1000:]))  # as in GetPostsSince: any 1000 of them
-            if "before" in query: posts = posts[[p["id"] for p in posts].index(query["before"]) + 1:]
-            return self.answer(listing(posts[:int(query["per_page"])]))
+        if path == "/users/me/sessions":
+            return self.answer([{"id": "s" * 26, "last_activity_at": 5, "create_at": 1, "expires_at": 0, "props": {}, "device_id": ""}])
+        if path.startswith("/posts/scheduled/team/"):
+            return self.answer({team: [{"id": "z" * 26, "channel_id": dev, "scheduled_at": now, "message": "later"}], "directChannels": None})
+        if re.search("^/teams/[^/]*/channels$", path):
+            return self.answer([{"id": c * 26, "name": n, "display_name": n} for c, n in (("x", "x-one"), ("y", "x-two"))])
+        if path.startswith("/users/username/"):
+            found = [i for i, name in names.items() if name == path[16:]]
+            return self.answer({"id": found[0], "username": path[16:]}) if found else self.answer({"message": "not found"}, 404)
+        if path == "/users/me/posts/flagged":  # filtered after paging, as on a real server
+            return self.answer(listing([post(f"saved{query['page']}-{i}", bob, old) for i in range(3)] if int(query["page"]) < 2 else []))
+        if path == f"/files/{pdf}/info" and mode == "file-info": return self.answer(info())
+        if path == f"/files/{pdf}": return self.answer(login_page if mode == "file-page" else "%PDF".ljust(4096))
+        if path.endswith("/thread"): return self.thread(path.split("/")[2], query)
+        if path.startswith("/posts/"):
+            found = self.fresh([p for p in self.posts if p["id"] == path[7:]])
+            return self.answer({k: v for k, v in found[0].items() if k[0] != "_"}) if found else self.answer({"message": "not found"}, 404)
+        if path.endswith("/posts"): return self.history(query)
         self.answer({"message": "not found"}, 404)
+    def thread(self, root, query):
+        found = [p for p in self.posts if root in (p["id"], p["root_id"])]
+        if not any(p["id"] == root for p in found): return self.answer({"message": "not found"}, 404)
+        # In no order at all unless asked: the newest one comes too late to be seen.
+        found.sort(key=lambda p: (p["create_at"], p["id"]) if "direction" in query else (p["id"] != root, p["id"] > "m", -p["create_at"]))
+        found = self.fresh(found)
+        if "fromPost" in query:
+            start = (int(query["fromCreateAt"]), query["fromPost"])
+            found = [p for p in found if p["id"] == root or (p["create_at"], p["id"]) > start]
+        page = found[:200]
+        answer = listing(page, has_next=len(found) > 200)
+        if self.mode == "truncated": answer["posts"].pop("late".ljust(26, "0"))
+        if self.mode == "short": answer = listing(page[:1])
+        self.answer(answer)
+    def history(self, query):
+        posts = sorted((p for p in self.posts if not p.get("_late")), key=lambda p: -p["create_at"])
+        if "since" in query: return self.answer(listing(posts[-1000:]))  # as in GetPostsSince: any 1000 of them
+        size, page = int(query["per_page"]), int(query.get("page", 0))
+        if self.mode == "deep" and (page or "before" in query): return self.answer({"message": "no access"}, 403)
+        if "before" in query:
+            limit = next(p["create_at"] for p in self.posts if p["id"] == query["before"])
+            posts = [p for p in posts if p["create_at"] < limit]
+        if self.mode == "shuffled" and page: posts = posts[::-1]
+        self.answer(listing(posts[page * size:(page + 1) * size], **({"first_inaccessible_post_time": now} if self.mode == "hidden" else {})))
     def write(self):
+        self.load()
+        path = self.path[7:]
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or "null")
-        if self.path.endswith("/users/ids"): return self.answer([{"id": i, "username": "bob"} for i in body])
-        with open(work + "/writes", "a") as log: log.write(f"{self.command} {self.path[7:]}\n")
+        # Two POST requests only read.
+        if path == "/users/ids": return self.answer([{"id": i, "username": names.get(i, "someone")} for i in body])
+        if path.endswith("/posts/search"): return self.fault(path) or self.answer(listing([]))
+        with open(work + "/writes", "a") as log: log.write(f"{self.command} {path}\n")
+        if self.fault(path): return
+        if path == "/channels/direct": return self.answer({"id": "k" * 26, "type": "D", "name": "__".join(body)}, 201)
+        if path == "/posts": return self.answer({"id": "n" * 26, **body}, 201)
+        if self.command == "DELETE" and path.startswith("/posts/") and self.mode != "thread":  # "thread": a replica that lags
+            Handler.posts = [p for p in self.posts if path[7:] not in (p["id"], p["root_id"])]
         self.answer({"status": "OK"})
-    do_POST = do_PUT = do_DELETE = write
+    do_POST = do_PUT = do_PATCH = do_DELETE = write
 
 server = HTTPServer(("127.0.0.1", 0), Handler)
 open(work + "/port", "w").write(str(server.server_port))
 server.serve_forever()
 PY
+  echo ok > "$WORK/mode"
   python3 "$WORK/server.py" "$WORK" &
   SERVER_PID=$!
   trap 'kill "$SERVER_PID" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -180,28 +284,194 @@ simulate() {
   expect "$@"
 }
 writes() { wc -l < "$WORK/writes" | tr -d ' '; }
+written() { paste -sd ' ' "$WORK/writes"; }
+# The only directory of the last backup
+backup() { ls -td "$WORK"/run/mattermost-backup-* | head -1; }
+
+# A server command needs a database: this psql logs what it is asked.
+fake_psql() {
+  mkdir -p "$WORK/bin" "$WORK/data"
+  cat > "$WORK/bin/psql" <<EOF
+#!/bin/sh
+cat | tee -a "$WORK/sql" | grep -q 'count(' && echo 3 || true
+EOF
+  chmod +x "$WORK/bin/psql"
+}
+
+# Every command that has a dry run, in every form: nothing changes on the server.
+dry_runs() {
+  local command line tested=""
+  while IFS='|' read -r mode line; do
+    # shellcheck disable=SC2086
+    simulate "$mode" 0 "ry run" $line --dry-run
+    check "no change on the server" "$(written)" ""
+    tested="$tested ${line%% *}"
+  done <<'EOF'
+ok|read-all
+ok|join x-*
+ok|join x-one
+ok|schedule dev later --in 2h
+ok|schedule @bob later --in 2h
+ok|schedule --cancel zzzzzzzzzzzzzzzzzzzzzzzzzz
+ok|sessions --revoke ssssssssssssssssssssssssss
+ok|sessions --inactive 30
+stale|leave-channels --inactive 30
+ok|leave-team team
+file|delete-messages
+shared|delete-messages --include-threads
+shared|delete-messages --blank-threads
+EOF
+  fake_psql
+  : > "$WORK/sql"
+  OUT=$(PATH="$WORK/bin:$PATH" PGDATABASE=x run server-cleanup --older-than 30 --data-dir "$WORK/data" --dry-run 2>&1) || fail "server-cleanup --dry-run"
+  check "server-cleanup --dry-run only reads the database" "$(grep -c SELECT "$WORK/sql") $(grep -ciE 'DELETE FROM|UPDATE ' "$WORK/sql" || true)" "3 0"
+  tested="$tested server-cleanup"
+  for command in $(run --help | awk '/^  [a-z]/ { print $1 }'); do
+    if [[ " $tested " == *" $command "* ]]; then continue; fi
+    simulate ok 2 "Unknown option: --dry-run" "$command" --dry-run
+    check "no change on the server" "$(written)" ""
+  done
+}
 
 simulated() {
-  local command kind
+  local command kind root="root0000000000000000000000" file="file0000000000000000000000"
   fake_server
   mkdir "$WORK/run"
   cd "$WORK/run"
   simulate ok 0 "Deleted 1 message" delete-messages --yes
-  check "the message is deleted" "$(cat "$WORK/writes")" "DELETE /posts/root0000000000000000000000"
+  check "the message is deleted" "$(written)" "DELETE /posts/$root"
 
-  # An answer that is not a thread says nothing about the replies.
-  simulate "html /thread$" 1 "could not be processed" delete-messages --yes
-  check "nothing deleted after an unreadable thread" "$(writes)" 0
+  # The helper of the live test must tell a deleted message from a server that fails.
+  URL="$MM_URL" ALICE=token
+  check "exists: a message" "$(exists "$root")" no
+  echo ok > "$WORK/mode"
+  check "exists: a message that is there" "$(exists "$root")" yes
+  echo "down /posts/" > "$WORK/mode"
+  check "exists: a server that fails" "$(exists "$root")" "HTTP 503"
+  echo "html /posts/" > "$WORK/mode"
+  check "exists: a foreign page" "$(exists "$root")" "unexpected answer"
+
+  # A message goes to the exact target, or nowhere.
+  simulate names 0 "Sent to @bob" send @bob "For Bob only"
+  check "@bob is never a channel called @bob" "$(written)" "POST /channels/direct POST /posts"
+  simulate names 0 "Sent to @carol" send @Carol hi
+  check "a direct channel that exists is used" "$(written)" "POST /posts"
+  simulate names 1 "Cannot load user @nobody" send @nobody hi
+  simulate names 1 "team/support team/support-2" send support hi
+  simulate names 0 "Sent to team/support" send team/support hi
+  simulate names 0 "Sent to team/impostor" send impostor hi
+  simulate names 1 "No channel '@bob'" mute @bob
+  simulate names 1 "No channel '@bob'" delete-messages --channel @bob --yes
+  simulate names 1 "Several teams match" leave-team team --yes
+  check "nothing written for an ambiguous team" "$(written)" ""
+  simulate names 0 "Left the team" leave-team tttttttttttttttttttttttttt --yes
+  simulate ok 1 "Nothing to join" join nope
+  simulate ok 1 "1 name(s)" join x-one nope
+  check "the other channel is joined" "$(written)" "POST /channels/xxxxxxxxxxxxxxxxxxxxxxxxxx/members"
+
+  dry_runs
+
+  # Confirmation
+  simulate ok 0 "Cancelled." schedule --cancel zzzzzzzzzzzzzzzzzzzzzzzzzz --yes
+  check "the scheduled message is cancelled" "$(written)" "DELETE /posts/schedule/zzzzzzzzzzzzzzzzzzzzzzzzzz"
+  simulate ok 0 "Revoked 1 session" sessions --revoke ssssssssssssssssssssssssss --yes
+  while read -r command; do
+    # shellcheck disable=SC2086
+    simulate ok 1 "Refusing" $command
+    check "nothing written without a confirmation" "$(written)" ""
+  done <<'EOF'
+schedule --cancel zzzzzzzzzzzzzzzzzzzzzzzzzz
+sessions --revoke ssssssssssssssssssssssssss
+sessions --inactive 30
+join x-*
+leave-channels --inactive 30
+leave-team team
+delete-messages
+delete-messages --blank-threads
+EOF
+  simulate ok 1 "No scheduled message" schedule --cancel qqqqqqqqqqqqqqqqqqqqqqqqqq --yes
+  simulate ok 1 "no session" sessions --revoke qqqqqqqqqqqqqqqqqqqqqqqqqq --yes
+  check "nothing written for an unknown ID" "$(written)" ""
+
+  # Threads: nothing disappears that was not asked for and backed up.
+  simulate own-reply 0 "Kept 1 message" delete-messages --before 2025-01-01 --yes
+  check "a newer reply of one's own is kept" "$(written)" ""
+  for kind in truncated short; do
+    simulate "$kind" 1 "could not be processed" delete-messages --yes
+    check "nothing deleted after an incomplete thread ($kind)" "$(written)" ""
+  done
+  for kind in html empty forbidden missing; do
+    simulate "$kind /thread$" 1 "Deleted 0 message" delete-messages --yes
+    [[ "$OUT" == *"could not be processed"* ]] || fail "a failed check is reported ($kind)"
+    check "nothing deleted after an unreadable thread ($kind)" "$(written)" ""
+  done
+  grep -q "not found" "$(backup)/failed.tsv" || fail "the log explains the missing thread"
   # Recent servers return threads by pages of 200.
   simulate thread 0 "Kept 1 message" delete-messages --yes
   check "a reply on the second page of a thread is seen" "$(grep -c root0 "$WORK/writes" || true)" 0
-  # The server may leave the attachments out of the metadata.
-  simulate files 0 "Kept 1 message" delete-messages --yes
-  check "a message whose attachment is unknown is kept" "$(writes)" 0
+  check "its own replies are deleted" "$(writes)" 205
+  simulate edited 0 "Kept 2 message(s) edited" delete-messages --yes
+  check "an edited message is kept" "$(written)" "DELETE /posts/reply000000000000000000000"
+  simulate edited-reply 0 "Kept 1 message(s) edited" delete-messages --yes
+  check "an edited reply is not deleted with its thread" "$(written)" ""
+  simulate shared 0 "Deleted 1 message" delete-messages --include-threads --yes
+  check "--include-threads deletes the thread" "$(written)" "DELETE /posts/$root"
+  check "the replies are saved first" "$(jq -r .message "$(backup)/thread-replies.jsonl" | sort | paste -sd ' ' -)" "late reply"
+  check "with their files" "$(cat "$(backup)"/files/*report.pdf | wc -c | tr -d ' ')" 4096
 
+  # Attachments
+  simulate file 0 "Deleted 1 message" delete-messages --yes
+  simulate file-info 0 "Deleted 1 message" delete-messages --yes
+  check "the size is asked when it is not in the message" "$(written)" "DELETE /posts/$file"
+  simulate file-page 1 "received 20 bytes instead of 4096" delete-messages --yes
+  check "a message whose attachment is not whole is kept" "$(written)" ""
+  check "no false attachment in the backup" "$(find "$(backup)/files" -type f)" ""
+  # The server may leave the attachments out of the metadata.
+  simulate file-unknown 1 "Kept 1 message" delete-messages --yes
+  check "a message whose attachment is unknown is kept" "$(written)" ""
+  simulate file-unknown 0 "Deleted 1 message" delete-messages --skip-files --yes
+  simulate file-page 1 "could not be downloaded" download-files dev
+  simulate file 0 "Downloaded 1 new" download-files dev
+  echo cut > "$(echo mattermost-files-team-dev/*report.pdf)"
+  simulate file 1 "another size" download-files dev
+  simulate file-unknown 0 "Attachment: unnamed" export dev
+
+  # Pages
+  simulate two 0 "Dry run" delete-messages --dry-run
+  check "each message is backed up once" "$(jq -r .message "$(backup)/my-posts.jsonl" | paste -sd ' ' -)" "second first"
+  while read -r kind count; do
+    simulate "$kind" 0 "" export dev --format jsonl
+    check "every message is exported once ($kind)" "$(jq -r .id <<< "$OUT" | wc -l | tr -d ' ') $(jq -r .id <<< "$OUT" | sort -u | wc -l | tr -d ' ')" "$count $count"
+    simulate "$kind" 0 "messages found:         $count" delete-messages --dry-run
+    check "every message is backed up once ($kind)" "$(count_messages)" "$count"
+  done <<'EOF'
+instant 201
+instants 485
+EOF
+  simulate shuffled 1 "others may be missing" export dev
+  simulate shuffled 1 "could not be fully scanned" delete-messages --dry-run
   # The server cuts `since` to 1000 messages, in no particular order.
-  simulate digest 0 "@alice 0" digest --since 1d
+  simulate busy 0 "@alice 0" digest --since 1d
   check "digest reads every message" "$(grep -c "@alice" <<< "$OUT")" 1200
+  simulate ok 0 "saved1-0" saved --json
+
+  # An incomplete history is never a success.
+  for kind in forbidden html empty; do
+    simulate "$kind /posts$" 1 "could not be fully scanned" delete-messages --yes
+    [[ "$OUT" != *"Nothing to delete."* ]] || fail "a failed scan finds nothing to delete"
+    simulate "$kind /posts$" 1 "could not be fully scanned" delete-messages --dry-run
+  done
+  simulate deep 1 "could not be fully scanned" delete-messages --dry-run
+  simulate deep 1 "Cannot load messages" export dev -o cut.jsonl
+  check "no file for a failed export" "$(find . -name cut.jsonl)" ""
+  simulate hidden 1 "incomplete" export dev
+  [[ "$OUT" == *"root"* ]] || fail "what the server shows is exported"
+  simulate hidden 1 "incomplete" digest
+  simulate hidden 1 "Deleted 1 message" delete-messages --yes
+  mkdir -p "$XDG_CONFIG_HOME/mattermost-helpers"
+  printf 'url=%s\ntoken=x\nkind=session\n' "$MM_URL" > "$XDG_CONFIG_HOME/mattermost-helpers/config"
+  simulate "forbidden /logout" 1 "did not revoke" logout
+  check "the session is forgotten anyway" "$(ls "$XDG_CONFIG_HOME/mattermost-helpers")" ""
 
   # A refused or foreign answer is an error, never "nothing found".
   for kind in forbidden html; do
@@ -217,16 +487,23 @@ simulated() {
 /channels$|delete-messages --yes
 /members$|unread
 /members$|read-all
+/display_settings/|unread
 /posts$|export dev
 /posts$|digest
+/posts$|delete-messages --yes
 /flagged$|saved
+/search$|search word
 /sessions$|sessions --inactive 1 --yes
+/sessions$|sessions --revoke ssssssssssssssssssssssssss --yes
 /team/|schedule
+/team/|schedule --cancel zzzzzzzzzzzzzzzzzzzzzzzzzz --yes
+/username/|send @bob hi
 /teams/.*/channels$|join x*  --yes
 EOF
   done
   cd "$ROOT"
 }
+count_messages() { jq -r .id "$(backup)/my-posts.jsonl" | wc -l | tr -d ' '; }
 
 # --- Live -------------------------------------------------------------------
 
@@ -249,7 +526,16 @@ new_user() {
 token_of() { sed -n 's/^token=//p' "$WORK/$1/mattermost-helpers/config"; }
 post() { call "$1" POST /posts "$(jq -n --arg c "$2" --arg m "$3" --arg r "${4:-}" \
   '{channel_id: $c, message: $m, root_id: $r}')" | jq -r .id; }
-exists() { call "$ALICE" GET "/posts/$1" | jq -r 'if .id and (.message != null) and (.status_code == null) then "yes" else "no" end'; }
+# exists ID: yes, no (only when the server says so), or what went wrong
+exists() {
+  local code
+  code=$(curl -sS -o "$WORK/exists" -w '%{http_code}' -H "Authorization: Bearer $ALICE" "$URL/api/v4/posts/$1") || code=000
+  case "$code" in
+    200) if jq -e --arg id "$1" '.id == $id' "$WORK/exists" >/dev/null 2>&1; then echo yes; else echo "unexpected answer"; fi ;;
+    404) echo no ;;
+    *) echo "HTTP $code" ;;
+  esac
+}
 
 live() {
   local bob_id team dev old ops dm root reply plain file_id blank
@@ -269,6 +555,7 @@ live() {
   BOB=$(token_of bob)
   check "session file is private" "$(ls -l "$XDG_CONFIG_HOME/mattermost-helpers/config" | cut -c1-10)" "-rw-------"
   OUT=$(echo wrong | XDG_CONFIG_HOME="$WORK/none" run login "$URL" --user alice 2>&1) && fail "wrong password accepted"
+  [[ "$OUT" == *"HTTP 401"* ]] || fail "wrong password refused"
   pass "wrong password refused"
   expect 0 "@alice on $URL" whoami
 
@@ -369,6 +656,18 @@ live() {
   [[ "$OUT" == *"messages found:         230"* ]] || fail "delete-messages misses a message"
   pass "delete-messages scans every page"
 
+  # All of them in one millisecond: PostgreSQL may order them differently for each
+  # page. Then the export must fail, not leave some out.
+  query_mm "UPDATE posts SET createat = 1700000000000 WHERE channelid = '$ops'"
+  call "$ALICE" POST /caches/invalidate >/dev/null
+  if run export ops --format jsonl > "$WORK/instant" 2> "$WORK/instant.err"; then
+    check "export reads a page of simultaneous messages" "$(wc -l < "$WORK/instant" | tr -d ' ')" 230
+  else
+    OUT=$(cat "$WORK/instant.err")
+    [[ "$OUT" == *"others may be missing"* ]] || fail "export of simultaneous messages"
+    pass "export reports simultaneous messages that it cannot read"
+  fi
+
   # Deleting: Bob's root with a reply from Alice must survive.
   cd "$WORK"
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "Dry run" delete-messages --dry-run
@@ -409,7 +708,7 @@ live() {
   # Profiles
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "nickname:  -> Bobby" user-edit me --nickname Bobby
   XDG_CONFIG_HOME="$WORK/bob" expect 0 "nickname: Bobby -> " user-edit me --nickname ""
-  XDG_CONFIG_HOME="$WORK/bob" expect 1 "Cannot update" user-edit alice --nickname nope
+  XDG_CONFIG_HOME="$WORK/bob" expect 1 "Cannot update alice (HTTP 403)" user-edit alice --nickname nope
   expect 0 "first_name:  -> Robert" user-edit @bob --first-name Robert --position "Head of \"Ops\"" --email robert@example.com
   check "admin edits a user" "$(call "$ALICE" GET "/users/$bob_id" | jq -r '[.first_name, .position, .email] | join("|")')" 'Robert|Head of "Ops"|robert@example.com'
 
@@ -461,7 +760,7 @@ live_extras() {
   call "$BOB" PUT /users/me/preferences "[{\"user_id\":\"$id\",\"category\":\"flagged_post\",\"name\":\"$plain\",\"value\":\"true\"}]" >/dev/null
   as_bob 0 "$URL/acme/pl/$plain" saved
   as_bob 0 "Reminder set for" remind "$URL/acme/pl/$plain" --in 2h
-  as_bob 1 "Cannot load this message" remind abcdefghijklmnopqrstuvwxyz --in 2h
+  as_bob 1 "Cannot load this message (HTTP 404)" remind abcdefghijklmnopqrstuvwxyz --in 2h
   # The preview server has no license: only the refusal can be tested.
   as_bob 1 "requires a license" schedule dev later --in 2h
 
@@ -500,7 +799,7 @@ live_extras() {
   id=$(bob sessions --json | jq -r 'sort_by(.create_at) | last | .id')
   as_bob 0 "$id" sessions
   as_bob 0 "No session unused" sessions --inactive 30 --yes
-  as_bob 0 "Revoked 1 session" sessions --revoke "$id"
+  as_bob 0 "Revoked 1 session" sessions --revoke "$id" --yes
   XDG_CONFIG_HOME="$WORK/bob2" expect 1 "Session expired" whoami
   printf '%s\n' "$PASSWORD" | XDG_CONFIG_HOME="$WORK/bob2" run login "$URL" --user bob >/dev/null 2>&1
   id=$(bob sessions --json | jq -r 'sort_by(.create_at) | last | .id')
