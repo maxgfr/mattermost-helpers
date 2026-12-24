@@ -433,6 +433,10 @@ EOF
   check "a message edited between two pages of its thread is kept" "$(written)" ""
   simulate limited 0 "Kept 1 message(s) with replies" delete-messages --yes
   check "a refused deletion is not tried again without a check" "$(written)" "DELETE /posts/$root"
+  # With --include-threads it is saved again, and does go with its thread.
+  simulate edited-reply 0 "Deleted 2 message(s)" delete-messages --include-threads --yes
+  [[ "$OUT" != *"Kept"* ]] || fail "an edited reply deleted with its thread is not reported as kept"
+  check "the new text of the reply is saved" "$(jq -r .message "$(backup)/thread-replies.jsonl")" "second thoughts"
   simulate shared 0 "Deleted 1 message" delete-messages --include-threads --yes
   check "--include-threads deletes the thread" "$(written)" "DELETE /posts/$root"
   check "the replies are saved first" "$(jq -r .message "$(backup)/thread-replies.jsonl" | sort | paste -sd ' ' -)" "late reply"

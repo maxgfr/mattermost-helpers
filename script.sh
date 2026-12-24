@@ -1969,7 +1969,7 @@ cmd_delete_messages() {
   local cutoff=null out mine failed_log channel_id label
   local index=0 channel_count scan_errors=0 hidden=false
   local total kept targets post_id is_root processed=0 deleted=0 skipped=0 errors=0
-  local file_id root_id size name unsaved=0 attempt blanks blanked=0 question="" edited=0 fingerprint code incomplete=""
+  local file_id root_id size name unsaved=0 attempt gone blanks blanked=0 question="" edited=0 fingerprint code incomplete=""
   parse_args 0 "--channel --before --include-threads --blank-threads --skip-files --team --dry-run --yes" "$@"
   if [[ "$OPT_INCLUDE_THREADS" == true && "$OPT_BLANK_THREADS" == true ]]; then
     usage_error "Choose either --include-threads or --blank-threads"
@@ -2110,6 +2110,7 @@ cmd_delete_messages() {
     printf '%s\t%s\t%s\n' "$post_id" "$HTTP_CODE" "$1" >> "$failed_log"
   }
 
+  : > "$TMP_DIR/edited"
   while IFS=$'\t' read -r -u 3 post_id is_root _ _ fingerprint; do
     processed=$((processed + 1))
     progress "Deleting $processed/$targets, $errors error(s)"
@@ -2132,7 +2133,16 @@ cmd_delete_messages() {
     done
     case "$code" in
       0)
-        if api_done; then deleted=$((deleted + 1)); else record_failure "$(post_error)"; fi
+        if api_done; then
+          deleted=$((deleted + 1))
+          if [[ "$is_root" == true ]]; then
+            # The replies kept because of an edit went with the thread, saved again.
+            gone=$(jq -r '.id' "$TMP_DIR/thread" | grep -cxFf "$TMP_DIR/edited") || true
+            deleted=$((deleted + gone)) edited=$((edited - gone))
+          fi
+        else
+          record_failure "$(post_error)"
+        fi
         ;;
       1)
         if [[ "$OPT_BLANK_THREADS" == true ]]; then
@@ -2141,7 +2151,10 @@ cmd_delete_messages() {
           skipped=$((skipped + 1))
         fi
         ;;
-      2) edited=$((edited + 1)) ;;
+      2)
+        edited=$((edited + 1))
+        echo "$post_id" >> "$TMP_DIR/edited"
+        ;;
       *) record_failure "$CHECK_ERROR" ;;
     esac
   done 3< "$TMP_DIR/targets"
