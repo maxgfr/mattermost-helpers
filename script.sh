@@ -541,23 +541,36 @@ setup() {
 
 # api METHOD PATH [JSON_FILE]: sets HTTP_CODE, writes the response to $BODY.
 # The token goes through a header file so it never shows up in `ps`.
-# curl --retry covers timeouts, 429 (honouring Retry-After) and 5xx.
+# curl --retry covers timeouts, 429 (honouring Retry-After) and 5xx. RETRIES=0 turns
+# it off for a request that must not be repeated blindly.
+RETRIES=4
 api() {
   local method="$1" path="$2" data="${3:-}"
   : > "$BODY"
   if [[ -n "$data" ]]; then
-    HTTP_CODE=$(curl -sS --max-time 60 --retry 4 -o "$BODY" -D "$TMP_DIR/headers" -w '%{http_code}' \
+    HTTP_CODE=$(curl -sS --max-time 60 --retry "$RETRIES" -o "$BODY" -D "$TMP_DIR/headers" -w '%{http_code}' \
       -X "$method" -H "@$AUTH_HEADER" -H "X-Requested-With: XMLHttpRequest" \
       -H "Content-Type: application/json" --data-binary "@$data" \
       "$MM_SERVER/api/v4$path" </dev/null) || HTTP_CODE="000"
   else
-    HTTP_CODE=$(curl -sS --max-time 60 --retry 4 -o "$BODY" -D "$TMP_DIR/headers" -w '%{http_code}' \
+    HTTP_CODE=$(curl -sS --max-time 60 --retry "$RETRIES" -o "$BODY" -D "$TMP_DIR/headers" -w '%{http_code}' \
       -X "$method" -H "@$AUTH_HEADER" -H "X-Requested-With: XMLHttpRequest" \
       "$MM_SERVER/api/v4$path" </dev/null) || HTTP_CODE="000"
   fi
 }
 
 api_ok() { [[ "$HTTP_CODE" == 2?? ]]; }
+
+# api_wait ATTEMPT: after a failure that may pass, wait as curl --retry does. 1 when
+# another attempt is useless.
+api_wait() {
+  local delay
+  case "$HTTP_CODE" in 000|408|429|500|502|503|504) : ;; *) return 1 ;; esac
+  if [[ "$1" -gt 4 ]]; then return 1; fi
+  delay=$(awk 'tolower($1) == "retry-after:" { print $2; exit }' "$TMP_DIR/headers" | tr -d '\r')
+  [[ "$delay" =~ ^[0-9]{1,4}$ ]] || delay=$((1 << ($1 - 1)))
+  sleep "$delay"
+}
 
 error_message() {
   local message
@@ -1948,7 +1961,7 @@ cmd_delete_messages() {
   local cutoff=null out mine failed_log channel_id label
   local index=0 channel_count scan_errors=0 hidden=false
   local total kept targets post_id is_root processed=0 deleted=0 skipped=0 errors=0
-  local file_id root_id size name unsaved=0 blanks blanked=0 question="" edited=0 fingerprint code incomplete=""
+  local file_id root_id size name unsaved=0 attempt blanks blanked=0 question="" edited=0 fingerprint code incomplete=""
   parse_args 0 "--channel --before --include-threads --blank-threads --skip-files --team --dry-run --yes" "$@"
   if [[ "$OPT_INCLUDE_THREADS" == true && "$OPT_BLANK_THREADS" == true ]]; then
     usage_error "Choose either --include-threads or --blank-threads"
@@ -2096,12 +2109,21 @@ cmd_delete_messages() {
       unsaved=$((unsaved + 1))
       continue
     fi
-    # Much may have happened since the scan. Nothing is deleted on a doubt.
-    code=0
-    check_target "$post_id" "$is_root" "$fingerprint" "$out" || code=$?
+    # Much may have happened since the scan, or while the server refused the
+    # deletion. Nothing is deleted on a doubt.
+    attempt=0
+    while true; do
+      code=0
+      check_target "$post_id" "$is_root" "$fingerprint" "$out" || code=$?
+      if [[ "$code" -ne 0 ]]; then break; fi
+      RETRIES=0
+      api DELETE "/posts/$post_id"
+      RETRIES=4
+      attempt=$((attempt + 1))
+      if api_ok || ! api_wait "$attempt"; then break; fi
+    done
     case "$code" in
       0)
-        api DELETE "/posts/$post_id"
         if api_ok; then deleted=$((deleted + 1)); else record_failure "$(post_error)"; fi
         ;;
       1)

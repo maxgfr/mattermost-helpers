@@ -137,6 +137,8 @@ def world(mode):
         "short": lambda: [root, post("late", bob, now, "root", _late=True)],
         "edited": lambda: [post("root", me, old, _now="second thoughts"), post("reply", me, old + 1, "root"),
                            post("fresh", me, old + 2, _now="typo fixed")],
+        # Bob's reply arrives while the server refuses the first deletion
+        "limited": lambda: [root, post("late", bob, now, "root", _late=True)],
         "edited-reply": lambda: [root, post("reply", me, old + 1, "root", _now="second thoughts")],
         "shared": lambda: [root, post("reply", bob, old + 1, "root", file_ids=[pdf], metadata={"files": [info()]}),
                            post("late", carol, now, "root", _late=True)],
@@ -169,13 +171,13 @@ def listing(posts, **more):
     return {"order": [p["id"] for p in sent], "posts": {p["id"]: p for p in sent}, **more}
 
 class Handler(BaseHTTPRequestHandler):
-    mode, stamp, posts = "", 0, []
+    mode, stamp, posts, refused = "", 0, [], False
     def log_message(self, *args): pass
     def load(self):
         stamp = os.stat(work + "/mode").st_mtime_ns
         if stamp != Handler.stamp:
             Handler.stamp, Handler.mode = stamp, open(work + "/mode").read().strip()
-            Handler.posts = world(Handler.mode)
+            Handler.posts, Handler.refused = world(Handler.mode), False
     def answer(self, body, code=200):
         data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         self.send_response(code)
@@ -189,7 +191,8 @@ class Handler(BaseHTTPRequestHandler):
                          "missing": {"message": "not found"}}[kind], {"forbidden": 403, "down": 503, "missing": 404}.get(kind, 200))
             return True
     def fresh(self, posts):
-        replies = lambda p: sum(1 for r in self.posts if r["root_id"] == p["id"])
+        hidden = self.mode == "limited" and not self.refused
+        replies = lambda p: 0 if hidden else sum(1 for r in self.posts if r["root_id"] == p["id"])
         return [{**p, "message": p.get("_now", p["message"]), "reply_count": replies(p)} for p in posts]
     def do_GET(self):
         self.load()
@@ -225,6 +228,7 @@ class Handler(BaseHTTPRequestHandler):
         self.answer({"message": "not found"}, 404)
     def thread(self, root, query):
         found = [p for p in self.posts if root in (p["id"], p["root_id"])]
+        if self.mode == "limited" and not self.refused: found = found[:1]
         if not any(p["id"] == root for p in found): return self.answer({"message": "not found"}, 404)
         # In no order at all unless asked: the newest one comes too late to be seen.
         found.sort(key=lambda p: (p["create_at"], p["id"]) if "direction" in query else (p["id"] != root, p["id"] > "m", -p["create_at"]))
@@ -256,6 +260,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.endswith("/posts/search"): return self.fault(path) or self.answer(listing([]))
         with open(work + "/writes", "a") as log: log.write(f"{self.command} {path}\n")
         if self.fault(path): return
+        if self.mode == "limited" and not self.refused:
+            Handler.refused = True
+            return self.answer({"message": "limit exceeded"}, 429)
         if path == "/channels/direct": return self.answer({"id": "k" * 26, "type": "D", "name": "__".join(body)}, 201)
         if path == "/posts": return self.answer({"id": "n" * 26, **body}, 201)
         if self.command == "DELETE" and path.startswith("/posts/") and self.mode != "thread":  # "thread": a replica that lags
@@ -414,6 +421,8 @@ EOF
   check "an edited message is kept" "$(written)" "DELETE /posts/reply000000000000000000000"
   simulate edited-reply 0 "Kept 1 message(s) edited" delete-messages --yes
   check "an edited reply is not deleted with its thread" "$(written)" ""
+  simulate limited 0 "Kept 1 message(s) with replies" delete-messages --yes
+  check "a refused deletion is not tried again without a check" "$(written)" "DELETE /posts/$root"
   simulate shared 0 "Deleted 1 message" delete-messages --include-threads --yes
   check "--include-threads deletes the thread" "$(written)" "DELETE /posts/$root"
   check "the replies are saved first" "$(jq -r .message "$(backup)/thread-replies.jsonl" | sort | paste -sd ' ' -)" "late reply"
