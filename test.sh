@@ -137,6 +137,8 @@ def world(mode):
         "short": lambda: [root, post("late", bob, now, "root", _late=True)],
         "edited": lambda: [post("root", me, old, _now="second thoughts"), post("reply", me, old + 1, "root"),
                            post("fresh", me, old + 2, _now="typo fixed")],
+        # The root is edited between the two pages of the last look at the thread
+        "turning": lambda: [root] + [post(f"other{i:04}", bob, old + 1 + i, "root") for i in range(205)],
         # Bob's reply arrives while the server refuses the first deletion
         "limited": lambda: [root, post("late", bob, now, "root", _late=True)],
         "edited-reply": lambda: [root, post("reply", me, old + 1, "root", _now="second thoughts")],
@@ -171,13 +173,13 @@ def listing(posts, **more):
     return {"order": [p["id"] for p in sent], "posts": {p["id"]: p for p in sent}, **more}
 
 class Handler(BaseHTTPRequestHandler):
-    mode, stamp, posts, refused = "", 0, [], False
+    mode, stamp, posts, refused, pages = "", 0, [], False, 0
     def log_message(self, *args): pass
     def load(self):
         stamp = os.stat(work + "/mode").st_mtime_ns
         if stamp != Handler.stamp:
             Handler.stamp, Handler.mode = stamp, open(work + "/mode").read().strip()
-            Handler.posts, Handler.refused = world(Handler.mode), False
+            Handler.posts, Handler.refused, Handler.pages = world(Handler.mode), False, 0
     def answer(self, body, code=200):
         data = body.encode() if isinstance(body, str) else json.dumps(body).encode()
         self.send_response(code)
@@ -234,6 +236,8 @@ class Handler(BaseHTTPRequestHandler):
         found.sort(key=lambda p: (p["create_at"], p["id"]) if "direction" in query else (p["id"] != root, p["id"] > "m", -p["create_at"]))
         found = self.fresh(found)
         if "fromPost" in query:
+            Handler.pages += 1
+            if self.mode == "turning" and self.pages == 2: found[0]["message"] = self.posts[0]["_now"] = "second thoughts"
             start = (int(query["fromCreateAt"]), query["fromPost"])
             found = [p for p in found if p["id"] == root or (p["create_at"], p["id"]) > start]
         page = found[:200]
@@ -425,6 +429,8 @@ EOF
   check "an edited message is kept" "$(written)" "DELETE /posts/reply000000000000000000000"
   simulate edited-reply 0 "Kept 1 message(s) edited" delete-messages --yes
   check "an edited reply is not deleted with its thread" "$(written)" ""
+  simulate turning 0 "Kept 1 message(s) edited" delete-messages --include-threads --yes
+  check "a message edited between two pages of its thread is kept" "$(written)" ""
   simulate limited 0 "Kept 1 message(s) with replies" delete-messages --yes
   check "a refused deletion is not tried again without a check" "$(written)" "DELETE /posts/$root"
   simulate shared 0 "Deleted 1 message" delete-messages --include-threads --yes

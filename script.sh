@@ -1892,7 +1892,8 @@ read_thread() {
     query=$(jq -r --arg root "$1" '[.posts[] | select(.id != $root)] | max_by([.create_at, .id])
       | "?direction=down&fromPost=\(.id)&fromCreateAt=\(.create_at)"' "$BODY") || return 1
   done
-  jq -cs 'unique_by(.id)[] | select((.delete_at // 0) == 0)' "$TMP_DIR/thread.raw" > "$TMP_DIR/thread" || return 1
+  # Every page repeats the root: the last one tells how it is now.
+  jq -cs 'group_by(.id)[] | last | select((.delete_at // 0) == 0)' "$TMP_DIR/thread.raw" > "$TMP_DIR/thread" || return 1
   # The server also counts the replies.
   jq -es --arg root "$1" '(map(select(.id == $root) | .reply_count // 0) | max) as $count
     | (map(select(.id != $root)) | length) >= $count' "$TMP_DIR/thread" >/dev/null || return 1
