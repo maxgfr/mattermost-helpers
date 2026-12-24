@@ -1416,18 +1416,20 @@ print_posts() {
 }
 
 cmd_saved() {
-  local page=0 size
+  local page=0 total
   parse_args 0 "--json" "$@"
   connect
   load_teams
   load_channels
   : > "$TMP_DIR/found"
-  while true; do
+  # The server cuts the pages, then leaves out the channels you cannot read anymore:
+  # a page may be short, or empty, before the last one. Your preferences tell the count.
+  fetch "/users/me/preferences" "your saved messages"
+  total=$(jq 'map(select(.category == "flagged_post")) | length' "$BODY" 2>/dev/null) ||
+    die "Cannot load your saved messages: the server did not answer with your preferences"
+  while [[ $((page * 200)) -lt "$total" ]]; do
     api GET "/users/me/posts/flagged?page=$page&per_page=200"
     require_posts "Cannot load your saved messages"
-    size=$(jq '.order | length' "$BODY")
-    # A page may be short: the server leaves out the channels you cannot read anymore.
-    if [[ "$size" -eq 0 ]]; then break; fi
     jq -c '.posts as $p | .order[] | $p[.]' "$BODY" >> "$TMP_DIR/found"
     page=$((page + 1))
   done

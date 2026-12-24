@@ -219,7 +219,10 @@ class Handler(BaseHTTPRequestHandler):
             found = [i for i, name in names.items() if name == path[16:]]
             return self.answer({"id": found[0], "username": path[16:]}) if found else self.answer({"message": "not found"}, 404)
         if path == "/users/me/posts/flagged":  # filtered after paging, as on a real server
-            return self.answer(listing([post(f"saved{query['page']}-{i}", bob, old) for i in range(3)] if int(query["page"]) < 2 else []))
+            return self.answer(listing([post(f"saved{query['page']}-{i}", bob, old) for i in range(3)] if query["page"] in "02" else []))
+        if path == "/users/me/preferences":  # 450 saved messages, page 1 is only channels that cannot be read anymore
+            return self.answer([{"user_id": "a" * 26, "category": "flagged_post", "name": f"{i:026}", "value": "true"} for i in range(450)]
+                               + [{"user_id": "a" * 26, "category": "theme", "name": "", "value": "{}"}])
         if path == f"/files/{pdf}/info" and mode == "file-info": return self.answer(info())
         if path == f"/files/{pdf}": return self.answer(login_page if mode == "file-page" else "%PDF".ljust(4096))
         if path.endswith("/thread"): return self.thread(path.split("/")[2], query)
@@ -511,7 +514,8 @@ EOF
   # The server cuts `since` to 1000 messages, in no particular order.
   simulate busy 0 "@alice 0" digest --since 1d
   check "digest reads every message" "$(grep -c "@alice" <<< "$OUT")" 1200
-  simulate ok 0 "saved1-0" saved --json
+  simulate ok 0 "saved2-0" saved --json
+  check "saved reads past a page without a readable message" "$(jq length <<< "$OUT")" 6
 
   # An incomplete history is never a success.
   for kind in forbidden html empty; do
@@ -565,6 +569,7 @@ EOF
 /posts$|digest
 /posts$|delete-messages --yes
 /flagged$|saved
+/preferences$|saved
 /search$|search word
 /sessions$|sessions --inactive 1 --yes
 /sessions$|sessions --revoke ssssssssssssssssssssssssss --yes
