@@ -2369,7 +2369,7 @@ sql() { psql --no-password -X -q -A -t -v ON_ERROR_STOP=1; }
 safe_path() { case "/$1/" in //*|*/../*) return 1 ;; *) return 0 ;; esac; }
 
 cmd_server_cleanup() {
-  local cutoff expired posts files path aside present=0 moved=0 failed=0
+  local cutoff expired posts files path list aside="" present=0 moved=0 failed=0
   parse_args 0 "--older-than --server-dir --data-dir --output --skip-files --dry-run --yes" "$@"
   is_days "$OPT_OLDER_THAN" || usage_error "--older-than needs a number of days"
   require_consent_possible
@@ -2408,18 +2408,29 @@ EOF
   if [[ "$OPT_DRY_RUN" == true ]]; then echo "Dry run: nothing was changed."; return 0; fi
   confirm DELETE "Posts cannot be restored without a backup. Type DELETE to continue: " || return 0
 
+  # Once the rows are gone, only this list tells which files to move: it goes to its
+  # final place before anything is deleted, and stays there until all are moved.
+  list="$TMP_DIR/paths"
+  if [[ "$OPT_SKIP_FILES" != true ]]; then
+    aside="$OUTPUT_DIR/mattermost-purged-$(date +%Y%m%d-%H%M%S)"
+    mkdir "$aside" || die "Cannot create $aside, nothing was changed"
+    list="$aside/not-moved.txt"
+  fi
+
   # List and delete in one transaction, so the list matches what was deleted.
   { echo "BEGIN ISOLATION LEVEL REPEATABLE READ;"
     cat "$TMP_DIR/paths.sql"
     echo "DELETE FROM fileinfo WHERE $expired;"
     echo "DELETE FROM posts WHERE $expired;"
     echo "COMMIT;"
-  } | sql > "$TMP_DIR/paths" || die "The database refused the cleanup, nothing was changed"
+  } | sql > "$list" || {
+    if [[ -n "$aside" ]]; then rm -f "$list"; rmdir "$aside"; fi
+    die "The database refused the cleanup, nothing was changed"
+  }
   echo "Purged $posts post(s)."
-  if [[ "$OPT_SKIP_FILES" == true || ! -s "$TMP_DIR/paths" ]]; then return 0; fi
+  if [[ "$OPT_SKIP_FILES" == true ]]; then return 0; fi
+  if [[ ! -s "$list" ]]; then rm -f "$list"; rmdir "$aside"; return 0; fi
 
-  aside="$OUTPUT_DIR/mattermost-purged-$(date +%Y%m%d-%H%M%S)"
-  mkdir "$aside"
   while IFS= read -r path; do
     if ! safe_path "$path"; then warn "Skipped unsafe path: $path"; continue; fi
     [[ -f "$DATA_DIR/$path" ]] || continue
@@ -2428,10 +2439,11 @@ EOF
     else
       failed=$((failed + 1))
     fi
-  done < "$TMP_DIR/paths"
+  done < "$list"
+  if [[ "$failed" -eq 0 ]]; then rm -f "$list"; fi
   echo "Moved $moved file(s) to $aside"
   echo "Delete that directory to free the space."
-  [[ "$failed" -eq 0 ]] || die "$failed file(s) could not be moved (see above)"
+  [[ "$failed" -eq 0 ]] || die "$failed file(s) could not be moved (see above). They are among those listed in $list"
 }
 
 # --- Completion -------------------------------------------------------------

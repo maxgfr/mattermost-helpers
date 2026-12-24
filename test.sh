@@ -310,6 +310,39 @@ EOF
   chmod +x "$WORK/bin/psql"
 }
 
+# The database forgets the files once the cleanup is committed: their list must
+# already be on the disk.
+cleanup_inventory() {
+  local purged="$WORK/out/mattermost-purged-20260101-000000"
+  mkdir -p "$WORK/out" "$WORK/data/a"
+  echo one > "$WORK/data/a/one.txt"
+  cat > "$WORK/bin/psql" <<EOF
+#!/bin/sh
+query=\$(cat)
+echo "\$query" >> "$WORK/sql"
+case "\$query" in *'count('*) echo 3 ;; *) echo a/one.txt ;; esac
+EOF
+  printf '#!/bin/sh\ncase "$1" in +%%Y*) echo 20260101-000000 ;; *) exec /bin/date "$@" ;; esac\n' > "$WORK/bin/date"
+  chmod +x "$WORK/bin/date"
+  set -- --older-than 30 --data-dir "$WORK/data" --output "$WORK/out" --yes
+
+  mkdir "$purged"
+  : > "$WORK/sql"
+  OUT=$(PATH="$WORK/bin:$PATH" PGDATABASE=x run server-cleanup "$@" 2>&1) && fail "a destination that exists is refused"
+  check "nothing is purged without a place for the files" "$(grep -c 'DELETE FROM' "$WORK/sql" || true)" 0
+  rmdir "$purged"
+
+  printf '#!/bin/sh\nkill -9 $PPID\n' > "$WORK/bin/mv"
+  chmod +x "$WORK/bin/mv"
+  OUT=$(PATH="$WORK/bin:$PATH" PGDATABASE=x run server-cleanup "$@" 2>&1) && fail "the cleanup is interrupted"
+  check "an interrupted cleanup leaves the list of the files" "$(cat "$purged/not-moved.txt")" a/one.txt
+  rm -r "$purged" "$WORK/bin/mv"
+
+  OUT=$(PATH="$WORK/bin:$PATH" PGDATABASE=x run server-cleanup "$@" 2>&1) || fail "server-cleanup"
+  check "the files are set aside, without the list" "$(cd "$purged"; find . -type f)" ./a/one.txt
+  rm "$WORK/bin/date"
+}
+
 # Every command that has a dry run, in every form: nothing changes on the server.
 dry_runs() {
   local command line tested=""
@@ -338,6 +371,7 @@ EOF
   OUT=$(PATH="$WORK/bin:$PATH" PGDATABASE=x run server-cleanup --older-than 30 --data-dir "$WORK/data" --dry-run 2>&1) || fail "server-cleanup --dry-run"
   check "server-cleanup --dry-run only reads the database" "$(grep -c SELECT "$WORK/sql") $(grep -ciE 'DELETE FROM|UPDATE ' "$WORK/sql" || true)" "3 0"
   tested="$tested server-cleanup"
+  cleanup_inventory
   for command in $(run --help | awk '/^  [a-z]/ { print $1 }'); do
     if [[ " $tested " == *" $command "* ]]; then continue; fi
     simulate ok 2 "Unknown option: --dry-run" "$command" --dry-run
