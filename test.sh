@@ -161,7 +161,7 @@ def world(mode):
 def channels(mode):
     def channel(cid, name, shown, kind="O"):
         return {"id": cid * 26, "name": name, "display_name": shown, "type": kind, "team_id": "" if kind == "D" else team,
-                "last_post_at": 5 if mode == "stale" else now, "create_at": 1, "total_msg_count": 9}
+                "last_post_at": 5 if mode in ("stale", "html /members/") else now, "create_at": 1, "total_msg_count": 9}
     found = [channel("c", "dev", "Dev")]
     if mode == "names":
         found += [channel("e", "impostor", "@bob"), channel("g", "support", "Old support"), channel("h", "support-2", "Support"),
@@ -491,6 +491,15 @@ EOF
   printf 'url=%s\ntoken=x\nkind=session\n' "$MM_URL" > "$XDG_CONFIG_HOME/mattermost-helpers/config"
   simulate "forbidden /logout" 1 "did not revoke" logout
   check "the session is forgotten anyway" "$(ls "$XDG_CONFIG_HOME/mattermost-helpers")" ""
+
+  # A sign-in page does not mean that the change was made.
+  simulate "html ^/posts/$root\$" 1 "Deleted 0 message" delete-messages --yes
+  simulate "html /view$" 1 "could not be marked" read-all
+  simulate "html /members$" 1 "Joined 0 channel" join x-one
+  simulate "html /members/" 1 "Left 0 channel" leave-channels --inactive 1 --yes
+  mkdir -p "$XDG_CONFIG_HOME/mattermost-helpers"
+  printf 'url=%s\ntoken=x\nkind=session\n' "$MM_URL" > "$XDG_CONFIG_HOME/mattermost-helpers/config"
+  simulate "html /logout" 1 "did not revoke" logout
 
   # A refused or foreign answer is an error, never "nothing found".
   for kind in forbidden html; do

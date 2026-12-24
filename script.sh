@@ -561,6 +561,9 @@ api() {
 
 api_ok() { [[ "$HTTP_CODE" == 2?? ]]; }
 
+# api_done: a change was made. A sign-in page may come with a 200 too.
+api_done() { api_ok && jq -e 'type == "object"' "$BODY" >/dev/null 2>&1; }
+
 # api_wait ATTEMPT: after a failure that may pass, wait as curl --retry does. 1 when
 # another attempt is useless.
 api_wait() {
@@ -575,6 +578,7 @@ api_wait() {
 error_message() {
   local message
   message=$(jq -r "$JQ_LIB"' .message // empty | clean' "$BODY" 2>/dev/null) || message=""
+  if [[ -z "$message" ]] && api_ok; then message="unexpected answer from the server"; fi
   echo "${message:-no details}"
 }
 
@@ -741,7 +745,7 @@ cmd_logout() {
     check_url "$MM_SERVER"
     set_auth "$MM_AUTH"
     api POST "/users/logout"
-    if ! api_ok && [[ "$HTTP_CODE" != 401 ]]; then
+    if ! api_done && [[ "$HTTP_CODE" != 401 ]]; then
       rm -f "$CONFIG_FILE"
       die "The session is forgotten here, but the server did not revoke it (HTTP $HTTP_CODE). Revoke it from another device."
     fi
@@ -1076,7 +1080,7 @@ cmd_read_all() {
     jq -n --arg id "$id" '{channel_id: $id, prev_channel_id: ""}' > "$TMP_DIR/view"
     api POST "/channels/members/me/view" "$TMP_DIR/view"
     if [[ "$HTTP_CODE" == 401 ]]; then progress_end; require_ok "Cannot mark $label as read"; fi
-    if ! api_ok; then
+    if ! api_done; then
       progress_end
       warn "$label: HTTP $HTTP_CODE, $(error_message)"
       failed=$((failed + 1))
@@ -1087,7 +1091,7 @@ cmd_read_all() {
   while IFS=$'\t' read -r -u 3 id name; do
     api PUT "/users/me/teams/$id/threads/read"
     # Servers without collapsed threads refuse this call; there is nothing to mark.
-    if ! api_ok && [[ "$COLLAPSED" == true ]]; then
+    if ! api_done && [[ "$COLLAPSED" == true ]]; then
       warn "Threads of $name: HTTP $HTTP_CODE, $(error_message)"
       failed=$((failed + 1))
     fi
@@ -1707,7 +1711,7 @@ cmd_join() {
   while IFS=$'\t' read -r -u 3 id label; do
     api POST "/channels/$id/members" "$TMP_DIR/member"
     if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot join $label"; fi
-    if api_ok; then
+    if api_done; then
       joined=$((joined + 1))
     else
       warn "$label: HTTP $HTTP_CODE, $(error_message)"
@@ -1788,7 +1792,7 @@ cmd_leave_channels() {
   while IFS=$'\t' read -r -u 3 id label _; do
     api DELETE "/channels/$id/members/$ME_ID"
     if [[ "$HTTP_CODE" == 401 ]]; then require_ok "Cannot leave $label"; fi
-    if ! api_ok; then
+    if ! api_done; then
       warn "$label: HTTP $HTTP_CODE, $(error_message)"
       failed=$((failed + 1))
     fi
@@ -2128,7 +2132,7 @@ cmd_delete_messages() {
     done
     case "$code" in
       0)
-        if api_ok; then deleted=$((deleted + 1)); else record_failure "$(post_error)"; fi
+        if api_done; then deleted=$((deleted + 1)); else record_failure "$(post_error)"; fi
         ;;
       1)
         if [[ "$OPT_BLANK_THREADS" == true ]]; then
