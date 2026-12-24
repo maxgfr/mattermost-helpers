@@ -1340,7 +1340,10 @@ cmd_schedule() {
     fi
     printf '%s' "$TEXT" | jq -Rs --arg c "$CHANNEL_ID" --arg u "$ME_ID" --argjson at "$at" \
       '{channel_id: $c, user_id: $u, message: ., scheduled_at: ($at * 1000)}' > "$TMP_DIR/post"
+    # A lost answer may hide a success, and nothing tells the server it is a retry.
+    RETRIES=0
     api POST "/posts/schedule" "$TMP_DIR/post"
+    RETRIES=4
     require_ok "Cannot schedule the message"
     echo "Scheduled for $(jq -nr "$JQ_LIB"" $at * 1000 | local_day") to $CHANNEL_LABEL"
     return 0

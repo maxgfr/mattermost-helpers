@@ -378,6 +378,10 @@ simulated() {
 
   dry_runs
 
+  # A gateway may give up on a request that the server carried out.
+  simulate "down ^/posts/schedule$" 1 "Cannot schedule" schedule dev later --in 2h
+  check "a message is never scheduled twice" "$(written)" "POST /posts/schedule"
+
   # Confirmation
   simulate ok 0 "Cancelled." schedule --cancel zzzzzzzzzzzzzzzzzzzzzzzzzz --yes
   check "the scheduled message is cancelled" "$(written)" "DELETE /posts/schedule/zzzzzzzzzzzzzzzzzzzzzzzzzz"
