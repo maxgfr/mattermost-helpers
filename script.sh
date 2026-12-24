@@ -18,6 +18,14 @@ warn() { echo "Warning: $*" >&2; }
 die() { echo "Error: $*" >&2; exit 1; }
 usage_error() { echo "Error: $*" >&2; echo "Run '$PROG --help' for usage." >&2; exit 2; }
 
+# save_output FILE: copy it to --output, which may have appeared since it was checked.
+save_output() {
+  if ! (set -C; : > "$OPT_OUTPUT") 2>/dev/null; then
+    if [[ -e "$OPT_OUTPUT" ]]; then die "$OPT_OUTPUT already exists"; else die "Cannot write $OPT_OUTPUT"; fi
+  fi
+  cat "$1" > "$OPT_OUTPUT"
+}
+
 # Single-line progress, only when someone is watching.
 progress() { if [[ -t 2 ]]; then printf '\r\033[K%s' "$*" >&2; fi; }
 progress_end() { if [[ -t 2 ]]; then printf '\r\033[K' >&2; fi; }
@@ -1150,7 +1158,7 @@ cmd_digest() {
     --slurpfile members "$TMP_DIR/members" --slurpfile channels "$CHANNELS" --slurpfile users "$USERS" \
     "$TMP_DIR/recent" > "$out"
   if [[ -n "$OPT_OUTPUT" ]]; then
-    cat "$out" > "$OPT_OUTPUT"
+    save_output "$out"
     info "Digest saved in $OPT_OUTPUT"
   else
     cat "$out"
@@ -1542,7 +1550,7 @@ cmd_export() {
     } > "$out.md"
   fi
   if [[ -n "$OPT_OUTPUT" ]]; then
-    cat "$out.$format" > "$OPT_OUTPUT"
+    save_output "$out.$format"
     info "Exported $(count_lines "$out.jsonl") messages from $CHANNEL_LABEL to $OPT_OUTPUT"
   else
     cat "$out.$format"

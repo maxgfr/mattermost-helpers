@@ -248,6 +248,7 @@ class Handler(BaseHTTPRequestHandler):
     def history(self, query):
         posts = sorted((p for p in self.posts if not p.get("_late")), key=lambda p: -p["create_at"])
         if "since" in query: return self.answer(listing(posts[-1000:]))  # as in GetPostsSince: any 1000 of them
+        if self.mode == "taken": open(work + "/run/taken.md", "w").write("mine")
         size, page = int(query["per_page"]), int(query.get("page", 0))
         if self.mode == "deep" and (page or "before" in query): return self.answer({"message": "no access"}, 403)
         if "before" in query:
@@ -487,6 +488,12 @@ EOF
   simulate deep 1 "could not be fully scanned" delete-messages --dry-run
   simulate deep 1 "Cannot load messages" export dev -o cut.jsonl
   check "no file for a failed export" "$(find . -name cut.jsonl)" ""
+  # Reading takes minutes: the destination may exist by the time of writing.
+  simulate taken 1 "already exists" export dev -o taken.md
+  check "a file created during the export is kept" "$(cat taken.md)" mine
+  rm taken.md
+  simulate taken 1 "already exists" digest -o taken.md
+  check "a file created during the digest is kept" "$(cat taken.md)" mine
   simulate hidden 1 "incomplete" export dev
   [[ "$OUT" == *"root"* ]] || fail "what the server shows is exported"
   simulate hidden 1 "incomplete" digest
